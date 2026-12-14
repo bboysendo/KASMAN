@@ -31,3 +31,37 @@ contracts/tool/target
 .dev.vars
 # Signed transactions written by kasman-pool (deploy, treasury, payout)
 *-txs*.json
+
+# --- Security hardening (audit 2026-12) ---
+# Archives: local build/deploy bundles (they can contain .dev.vars and builds)
+*.zip
+*.tar
+*.tar.gz
+*.tgz
+*.7z
+*.rar
+
+# Local AI tooling / per-machine launch configs
+.claude/
+
+# Env and secret files (wrangler also reads .env and .dev.vars.<env>)
+.env
+.env.*
+!.env.example
+.dev.vars*
+!.dev.vars.example
+*.pem
+*.key
+*.p12
+*.pfx
+*secret*.json
+*keys*.json
+
+# Payout / settlement artefacts written by hand or by kasman-pool
+settlement*.json
+export*.json
+
+# Vite / Vitest / TypeScript local output
+*.tsbuildinfo
+coverage
+.vite

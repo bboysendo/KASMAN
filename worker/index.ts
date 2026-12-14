@@ -13,7 +13,7 @@ import { LOCKED, config as onchain, hexToBytes, nftRedeem, p2shAddress, parseNft
 import { CHESTS, ENTRY_FEE_KAS, GAMES_GOAL, LIFE_PACKS, MAX_POTION_ORDER_QTY, POTIONS, QUESTS, X_HANDLE_RE, currentMonth, rarityOf, today } from "../src/lib/prices";
 import { verifyWalletSignature } from "./auth";
 import pools from "./pools.json";
-import type { Verified } from "./verifier";
+import { MAX_REPLAY_CHARS, type Rejected, type ReplayLimits, type Verified } from "./verifier";
 
 export { Verifier } from "./verifier";
 
@@ -28,8 +28,18 @@ export interface Env {
    * Must only ever be set in `.dev.vars` (gitignored, read by `wrangler dev` only — never by
    * `wrangler deploy`). Never add this to `wrangler.jsonc`'s `vars` or a deployed environment: it
    * turns off the only proof that an entry, lives pack or skin was actually paid for.
+   * Enforced in code too (`devSkipTxVerification`): ignored unless the request is for localhost /
+   * 127.0.0.1 / [::1] / *.localhost and the pools are not on mainnet.
    */
   DEV_SKIP_TX_VERIFICATION?: string;
+  /** Optional rate limiters (wrangler.jsonc `ratelimits`); missing in tests = no limit. */
+  AUTH_LIMITER?: Limiter;
+  API_LIMITER?: Limiter;
+}
+
+/** Workers Rate Limiting binding (only the part used here). */
+export interface Limiter {
+  limit(options: { key: string }): Promise<{ success: boolean }>;
 }
 
 const SOMPI = 100_000_000;
@@ -38,8 +48,28 @@ const ADDRESS_PREFIX = pools.network === "mainnet" ? "kaspa" : "kaspatest";
 /** An unsubmitted game older than this cannot be submitted any more. */
 const GAME_TTL_MS = 24 * 60 * 60 * 1000;
 const NONCE_TTL_MS = 5 * 60 * 1000;
-/** Verifier instances; warm ones are reused across games. */
-const VERIFIERS = 4;
+/** A session (and its cookie) lasts this long after sign-in; the daily cron deletes older ones. */
+export const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+/** Unpaid orders older than this are deleted by the daily cron (an order can no longer be paid after). */
+export const UNPAID_ORDER_TTL_MS = 90 * 24 * 60 * 60 * 1000;
+/** Verification attempts per game; each may cost a full re-simulation in the Verifier. */
+export const MAX_SUBMIT_ATTEMPTS = 8;
+/** Largest JSON body accepted on any POST (a max-size replay plus a little). */
+const MAX_BODY_BYTES = MAX_REPLAY_CHARS + 4096;
+/** Verifier instances; warm ones are reused across games. Each one runs one simulation at a time. */
+const VERIFIERS = 16;
+
+const LOCAL_HOSTNAMES = new Set(["localhost", "127.0.0.1", "[::1]"]);
+
+/**
+ * True only when DEV_SKIP_TX_VERIFICATION may skip the on-chain payment checks: the flag is
+ * "true", the request is for a local dev host and the pools are not on mainnet. A flag that
+ * reaches a deployed Worker by mistake is therefore ignored (and logged by `handle`).
+ */
+export function devSkipTxVerification(flag: string | undefined, hostname: string, network: string) {
+  if (flag !== "true" || network === "mainnet") return false;
+  return LOCAL_HOSTNAMES.has(hostname) || hostname.endsWith(".localhost");
+}
 
 class HttpError extends Error {
   status: number;
@@ -99,7 +129,9 @@ const sessionToken = (req: Request) => req.headers.get("cookie")?.match(new RegE
 async function sessionAddress(req: Request, env: Env): Promise<string | null> {
   const token = sessionToken(req);
   if (!token) return null;
-  const row = await env.DB.prepare("SELECT address FROM sessions WHERE token = ?").bind(token).first<{ address: string }>();
+  const row = await env.DB.prepare("SELECT address FROM sessions WHERE token = ? AND created_at > ?")
+    .bind(token, Date.now() - SESSION_TTL_MS)
+    .first<{ address: string }>();
   return row?.address ?? null;
 }
 
@@ -216,9 +248,14 @@ const hexToText = (hex: string) => new TextDecoder().decode(new Uint8Array((hex.
  * carry the player's KasmanRewards record (an input from the covenant); a wallet input proves
  * the payer. Throws 202 while the transaction is not accepted yet, so the client can retry.
  */
-export async function verifyPayment(env: Env, txId: string, order: { id: string; pool: string; sompi: number; address: string }) {
-  // See Env.DEV_SKIP_TX_VERIFICATION: local dev only, never on a deployed Worker.
-  if (env.DEV_SKIP_TX_VERIFICATION === "true") return;
+export async function verifyPayment(
+  env: Env,
+  txId: string,
+  order: { id: string; pool: string; sompi: number; address: string },
+  { skipChain = false }: { skipChain?: boolean } = {},
+) {
+  // See Env.DEV_SKIP_TX_VERIFICATION / devSkipTxVerification: local dev only, never on a deployed Worker.
+  if (skipChain) return;
   const tx = await kaspaTx(env, txId);
   if (parsePayload(hexToText(tx.payload ?? ""))?.orderId !== order.id) throw new HttpError(400, "Transaction is for another order");
   const paid = (tx.outputs ?? []).filter((o) => o.script_public_key_address === order.pool).reduce((sum, o) => sum + Number(o.amount), 0);
@@ -309,7 +346,7 @@ async function signIn(env: Env, body: Record<string, unknown>) {
     env.DB.prepare("DELETE FROM nonces WHERE created_at < ?").bind(Date.now() - NONCE_TTL_MS),
   ]);
   return json(await me(env, address), {
-    headers: { "set-cookie": `${SESSION_COOKIE}=${token}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=31536000` },
+    headers: { "set-cookie": `${SESSION_COOKIE}=${token}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=${SESSION_TTL_MS / 1000}` },
   });
 }
 
@@ -322,19 +359,44 @@ async function submitScore(env: Env, address: string, body: Record<string, unkno
   const now = Date.now();
   if (now - game.started_at > GAME_TTL_MS) throw new HttpError(410, "Game expired");
 
-  const verifier = env.VERIFIER.get(env.VERIFIER.idFromName(`verifier-${parseInt(game.id.slice(0, 8), 16) % VERIFIERS}`));
-  const result = (await verifier.verify(String(body.replay))) as Verified | null;
-  if (!result) throw new HttpError(400, "Invalid replay");
-  if (result.seed !== game.seed) throw new HttpError(400, "Replay is not from this game");
-  // Pauses only add wall time, so a real run always took at least this long.
-  if (now - game.started_at < (result.frames / FPS) * 1000 * 0.95) throw new HttpError(400, "Run finished faster than real time");
-  if (result.score !== body.score) throw new HttpError(400, "Score does not match replay");
+  const replay = body.replay;
+  if (typeof replay !== "string" || replay.length === 0) throw new HttpError(400, "Invalid replay");
+  if (replay.length > MAX_REPLAY_CHARS) throw new HttpError(413, "Replay too large");
+
+  // Claim one verification attempt before any heavy work: a game can be re-submitted after a
+  // rejection (network errors, a stale tab), but only MAX_SUBMIT_ATTEMPTS times in total.
+  const attempt = await env.DB.prepare("UPDATE games SET attempts = attempts + 1 WHERE id = ? AND submitted_at IS NULL AND attempts < ?")
+    .bind(game.id, MAX_SUBMIT_ATTEMPTS)
+    .run();
+  if (attempt.meta.changes !== 1) throw new HttpError(429, "Too many submit attempts for this game");
+
   const [owned, potions] = await Promise.all([
     env.DB.prepare("SELECT qty FROM inventory WHERE address = ? AND kind = 'lives' AND item = ''").bind(address).first<{ qty: number }>(),
     env.DB.prepare("SELECT item, qty FROM inventory WHERE address = ? AND kind = 'potion'").bind(address).all<{ item: string; qty: number }>(),
   ]);
-  if (result.boughtLives > (owned?.qty ?? 0)) throw new HttpError(400, "Replay uses more bought lives than owned");
   const ownedPotion = (item: string) => potions.results.find((r) => r.item === item)?.qty ?? 0;
+  // Pauses only add wall time, so a real run always took at least (frames / FPS) * 0.95 seconds.
+  const limits: ReplayLimits = {
+    seed: game.seed,
+    maxFrames: Math.floor(((now - game.started_at) * FPS) / (1000 * 0.95)),
+    owned: {
+      lives: owned?.qty ?? 0,
+      shield: ownedPotion("shield"), freeze: ownedPotion("freeze"), surge: ownedPotion("surge"),
+      speed: ownedPotion("speed"), magnet: ownedPotion("magnet"), ghosthunt: ownedPotion("ghosthunt"),
+    },
+  };
+
+  // The Verifier runs the cheap pre-checks itself and only simulates a replay that passes them.
+  const verifier = env.VERIFIER.get(env.VERIFIER.idFromName(`verifier-${parseInt(game.id.slice(0, 8), 16) % VERIFIERS}`));
+  const verdict = (await verifier.verify(replay, limits)) as Verified | Rejected | null;
+  if (!verdict) throw new HttpError(400, "Invalid replay");
+  if ("error" in verdict) throw new HttpError(400, verdict.error);
+  const result = verdict;
+  // Same checks again on the simulated result (defense in depth; all cheap).
+  if (result.seed !== game.seed) throw new HttpError(400, "Replay is not from this game");
+  if (now - game.started_at < (result.frames / FPS) * 1000 * 0.95) throw new HttpError(400, "Run finished faster than real time");
+  if (result.score !== body.score) throw new HttpError(400, "Score does not match replay");
+  if (result.boughtLives > (owned?.qty ?? 0)) throw new HttpError(400, "Replay uses more bought lives than owned");
   if (result.shieldUsed > ownedPotion("shield")) throw new HttpError(400, "Replay uses more Ghost Shield than owned");
   if (result.freezeUsed > ownedPotion("freeze")) throw new HttpError(400, "Replay uses more Ghost Freeze than owned");
   if (result.surgeUsed > ownedPotion("surge")) throw new HttpError(400, "Replay uses more Score Surge than owned");
@@ -391,10 +453,43 @@ async function submitScore(env: Env, address: string, body: Record<string, unkno
   return { score: result.score, month };
 }
 
+/** Reads a POST body as a JSON object, refusing anything over MAX_BODY_BYTES before parsing it. */
+async function readBody(req: Request): Promise<Record<string, unknown>> {
+  if (Number(req.headers.get("content-length") ?? 0) > MAX_BODY_BYTES) throw new HttpError(413, "Request too large");
+  const text = await req.text();
+  if (text.length > MAX_BODY_BYTES) throw new HttpError(413, "Request too large");
+  try {
+    const parsed: unknown = JSON.parse(text);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : {};
+  } catch {
+    return {};
+  }
+}
+
+/** Applies a rate limiter when it is bound; 429 when the key is over its limit. */
+async function rateLimit(limiter: Limiter | undefined, key: string) {
+  if (!limiter) return;
+  const { success } = await limiter.limit({ key });
+  if (!success) throw new HttpError(429, "Too many requests, slow down");
+}
+
+let warnedDevSkip = false;
+
 async function handle(req: Request, env: Env): Promise<Response> {
   const url = new URL(req.url);
   const path = url.pathname;
-  const body = req.method === "POST" ? ((await req.json().catch(() => ({}))) as Record<string, unknown>) : {};
+  if (req.method === "POST") {
+    // Per client IP. Sign-in is tight (it writes to D1 without a session); the rest is loose
+    // enough for /api/pay's polling (one call every 1.5 s while a payment is pending).
+    const ip = req.headers.get("cf-connecting-ip") ?? "local";
+    await rateLimit(path.startsWith("/api/auth/") ? env.AUTH_LIMITER : env.API_LIMITER, ip);
+  }
+  const body = req.method === "POST" ? await readBody(req) : {};
+  const skipChain = devSkipTxVerification(env.DEV_SKIP_TX_VERIFICATION, url.hostname, pools.network);
+  if (env.DEV_SKIP_TX_VERIFICATION === "true" && !skipChain && !warnedDevSkip) {
+    warnedDevSkip = true;
+    console.error(`DEV_SKIP_TX_VERIFICATION is set but ignored on ${url.hostname} (${pools.network}): remove it from this Worker's variables/secrets`);
+  }
 
   if (path === "/api/me" && req.method === "GET") return json(await me(env, await sessionAddress(req, env)));
 
@@ -436,7 +531,7 @@ async function handle(req: Request, env: Env): Promise<Response> {
     if (!order) throw new HttpError(404, "Unknown order");
     if (!order.paid_at) {
       const txId = String(body.txId);
-      await verifyPayment(env, txId, order);
+      await verifyPayment(env, txId, order, { skipChain });
       const claim = await env.DB.prepare("UPDATE orders SET tx_id = ?, paid_at = ? WHERE id = ? AND paid_at IS NULL")
         .bind(txId, Date.now(), order.id)
         .run()
@@ -525,6 +620,20 @@ async function handle(req: Request, env: Env): Promise<Response> {
   throw new HttpError(404, "Not found");
 }
 
+/**
+ * Daily housekeeping (wrangler.jsonc `triggers.crons`): deletes expired sign-in nonces, expired
+ * sessions and long-abandoned unpaid orders, so unauthenticated or forgotten rows cannot pile up
+ * in D1. Paid orders, games and the leaderboard are never touched.
+ */
+export async function cleanup(env: Env, now = Date.now()) {
+  const [nonces, sessions, orders] = await env.DB.batch([
+    env.DB.prepare("DELETE FROM nonces WHERE created_at < ?").bind(now - NONCE_TTL_MS),
+    env.DB.prepare("DELETE FROM sessions WHERE created_at < ?").bind(now - SESSION_TTL_MS),
+    env.DB.prepare("DELETE FROM orders WHERE paid_at IS NULL AND created_at < ?").bind(now - UNPAID_ORDER_TTL_MS),
+  ]);
+  return { nonces: nonces.meta.changes, sessions: sessions.meta.changes, orders: orders.meta.changes };
+}
+
 /** Public GETs (leaderboard, pool) are served from the edge cache for 30 s. Needs a custom domain; no-op on workers.dev. */
 const CACHED = new Set(["/api/leaderboard", "/api/pool"]);
 
@@ -545,5 +654,8 @@ export default {
       console.error(e);
       return json({ error: "Server error" }, { status: 500 });
     }
+  },
+  async scheduled(_controller, env, ctx) {
+    ctx.waitUntil(cleanup(env).then((deleted) => console.log("cleanup", JSON.stringify(deleted))));
   },
 } satisfies ExportedHandler<Env>;

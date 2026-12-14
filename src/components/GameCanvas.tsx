@@ -391,7 +391,7 @@ export default function GameCanvas({ seed, gameId, replay, resume, onGameOver }:
        * keeps it proportional) — no guessed height budget, it's simply as big as it can be. */}
       <div className="flex min-h-0 flex-1 flex-col items-stretch gap-2 pointer-coarse:landscape:flex-row">
         <div className="flex min-h-0 flex-1 items-center justify-center overflow-hidden">
-          <div className="relative aspect-[44/31] max-h-full w-full max-w-full overflow-hidden rounded-xl border border-kas/30 shadow-[0_0_40px_-10px] shadow-kas/40">
+          <div className="relative aspect-[44/31] max-h-full w-full max-w-full landscape:h-full landscape:w-auto lg:h-full lg:w-auto overflow-hidden rounded-xl border border-kas/30 shadow-[0_0_40px_-10px] shadow-kas/40">
             <div ref={hostRef} className="absolute inset-0" />
             {overlay && (
               <div className="pointer-events-none absolute inset-0 flex items-center justify-center">

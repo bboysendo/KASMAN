@@ -1,0 +1,48 @@
+# Normalize line endings: LF in the repository, native endings in the working tree.
+* text=auto
+
+# Source/config files: always text
+*.ts       text
+*.tsx      text
+*.js       text
+*.mjs      text
+*.json     text
+*.jsonc    text
+*.css      text
+*.html     text
+*.md       text
+*.sql      text
+*.sil      text
+*.rs       text
+*.toml     text
+*.py       text
+*.svg      text
+*.yaml     text
+*.yml      text
+Cargo.lock text
+
+# Shell scripts must keep LF (they break with CRLF); Windows scripts keep CRLF
+*.sh       text eol=lf
+*.ps1      text eol=crlf
+*.bat      text eol=crlf
+*.cmd      text eol=crlf
+
+# Lockfiles: no textual merge, keep LF
+pnpm-lock.yaml text eol=lf -diff merge=binary
+
+# Binary assets
+*.png  binary
+*.jpg  binary
+*.jpeg binary
+*.gif  binary
+*.webp binary
+*.ico  binary
+*.mp3  binary
+*.mp4  binary
+*.wav  binary
+*.ogg  binary
+*.wasm binary
+*.woff binary
+*.woff2 binary
+*.ttf  binary
+*.zip  binary

@@ -19,5 +19,12 @@
   "durable_objects": {
     "bindings": [{ "name": "VERIFIER", "class_name": "Verifier" }]
   },
-  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Verifier"] }]
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Verifier"] }],
+  // Daily housekeeping at 03:17 UTC: expired nonces, sessions and old unpaid orders (worker/index.ts cleanup).
+  "triggers": { "crons": ["17 3 * * *"] },
+  // Per-IP request limits (worker/index.ts handle). namespace_id: any integer unique in the account.
+  "ratelimits": [
+    { "name": "AUTH_LIMITER", "namespace_id": "4101", "simple": { "limit": 20, "period": 60 } },
+    { "name": "API_LIMITER", "namespace_id": "4102", "simple": { "limit": 300, "period": 60 } }
+  ]
 }

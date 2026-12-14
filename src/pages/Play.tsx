@@ -80,12 +80,13 @@ export default function Play() {
         <div
           role="tabpanel"
           aria-label="Game"
-          // The maze is the priority: at lg+ (desktop) this panel is capped to exactly what's left
-          // below the header so nothing scrolls, and the game section gets flex-1 so it claims all
-          // of that space the fixed-size sidebar doesn't need. Below lg it's normal scrollable flow.
-          className="flex flex-col gap-2 lg:h-[calc(100dvh_-_var(--header-h,4rem)_-_9rem)] lg:flex-row lg:gap-4 lg:overflow-hidden"
+          // The maze is the priority: at lg+ (desktop), or in landscape at any width (a rotated
+          // phone included), this panel is capped to exactly what's left below the header so nothing
+          // scrolls, and the game section gets flex-1 so it claims all of that space the fixed-size
+          // sidebar doesn't need. Otherwise (narrow portrait) it's normal scrollable flow.
+          className="flex flex-col gap-2 landscape:h-[calc(100dvh_-_var(--header-h,4rem)_-_9rem)] landscape:flex-row landscape:gap-4 landscape:overflow-hidden lg:h-[calc(100dvh_-_var(--header-h,4rem)_-_9rem)] lg:flex-row lg:gap-4 lg:overflow-hidden"
         >
-          <section className="flex min-h-0 flex-col lg:flex-1">
+          <section className="flex min-h-0 flex-col landscape:flex-1 landscape:items-center landscape:justify-center lg:flex-1 lg:items-center lg:justify-center">
             {view.kind === "gate" && <Gate onPaid={() => setRefresh((n) => n + 1)} onStart={(gameId, seed) => setView({ kind: "playing", gameId, seed })} />}
             {view.kind === "playing" && (
               <GameCanvas key={view.seed} gameId={view.gameId} seed={view.seed} resume={view.resume} onGameOver={(result) => setView({ kind: "over", gameId: view.gameId, result })} />
@@ -115,7 +116,7 @@ export default function Play() {
           {/* Collapsed (the default) this fits with room to spare; overflow-y-auto is only a safety
            * net for when Settings is expanded, whose full keybinding list is simply too tall to
            * also fit without scrolling — clipping it off with no way to reach it would be worse. */}
-          <aside className="flex min-w-0 shrink-0 flex-col gap-2 overflow-x-hidden lg:w-64 lg:overflow-y-auto">
+          <aside className="flex min-w-0 shrink-0 flex-col gap-2 overflow-x-hidden landscape:w-64 landscape:overflow-y-auto lg:w-64 lg:overflow-y-auto">
             <PrizePool pool={pool} compact />
             <PrizeDistribution pool={pool} compact />
             <SettingsPanel compact />
@@ -182,7 +183,13 @@ function Gate({ onStart, onPaid }: { onStart: (gameId: string, seed: number) => 
   };
 
   return (
-    <div className="flex aspect-[44/31] w-full max-h-full flex-col items-center justify-center gap-6 overflow-y-auto rounded-xl border border-kas/30 bg-[radial-gradient(ellipse_at_center,rgba(112,199,186,0.12),transparent_70%)] p-6 text-center">
+    <div
+      // justify-start (not -center): once the card is short enough that its content needs to
+      // scroll, centering it leaves the top end unreachable — scrollTop can't go negative, so the
+      // part centering pushed above the fold is simply gone. Starting from the top keeps everything
+      // reachable; overflow-y-auto is the real safety net either way, same reasoning as the aside's.
+      className="flex aspect-[44/31] w-full max-h-full landscape:h-full landscape:w-auto landscape:max-w-full lg:h-full lg:w-auto lg:max-w-full flex-col items-center justify-start gap-6 overflow-y-auto rounded-xl border border-kas/30 bg-[radial-gradient(ellipse_at_center,rgba(112,199,186,0.12),transparent_70%)] p-6 text-center"
+    >
       <h1 className="font-arcade text-2xl text-yellow-300 sm:text-4xl">KASMAN</h1>
       <p className="max-w-md text-white/70">
         One entry = one game with 3 lives. Every entry adds {ENTRY_FEE_KAS} {KAS_TICKER} to this month&apos;s pool. The top 3 verified scores share it.
@@ -285,7 +292,7 @@ function GameOver({ gameId, result, onSubmitted, onAgain, onReplay }: {
 
   return (
     <div
-      className={`flex aspect-[44/31] w-full max-h-full flex-col items-center justify-center gap-5 overflow-y-auto rounded-xl border p-6 text-center ${
+      className={`flex aspect-[44/31] w-full max-h-full landscape:h-full landscape:w-auto landscape:max-w-full lg:h-full lg:w-auto lg:max-w-full flex-col items-center justify-start gap-5 overflow-y-auto rounded-xl border p-6 text-center ${
         result.won
           ? "border-yellow-300/40 bg-[radial-gradient(ellipse_at_center,rgba(253,224,71,0.14),transparent_70%)]"
           : "border-red-500/30 bg-[radial-gradient(ellipse_at_center,rgba(255,71,87,0.12),transparent_70%)]"

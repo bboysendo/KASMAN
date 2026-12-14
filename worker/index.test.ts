@@ -11,9 +11,9 @@ import { createRecorder, encodeReplay } from "../src/game/engine/replay";
 import { FREE, LOCKED, addressPubkey, config, entrySigscript, nftRedeem, p2shAddress, pushInt } from "../src/lib/covenant";
 import { MAX_POTION_ORDER_QTY, POTION_PRICE, QUESTS } from "../src/lib/prices";
 import { schnorrAddress } from "./auth";
-import worker, { orderPayload, type Env } from "./index";
+import worker, { MAX_SUBMIT_ATTEMPTS, SESSION_TTL_MS, cleanup, devSkipTxVerification, orderPayload, type Env } from "./index";
 import pools from "./pools.json";
-import { verifyReplay } from "./verifier";
+import { MAX_REPLAY_CHARS, verifyReplay } from "./verifier";
 
 /** Just enough of D1 on top of node:sqlite for the Worker's queries. */
 function d1(db: DatabaseSync) {
@@ -529,5 +529,72 @@ describe("worker", () => {
       outputs: [{ amount: 200000000, script_public_key_address: "kaspatest:record2" }, { amount: order.sompi, script_public_key_address: order.address }],
     });
     expect((await call("/pay", { orderId: order.orderId, txId })).data).toMatchObject({ tickets: 1 });
+  });
+
+  it("ignores DEV_SKIP_TX_VERIFICATION outside localhost", async () => {
+    await connect();
+    env.DEV_SKIP_TX_VERIFICATION = "true";
+    const unpaidTx = "ab".repeat(32);
+    // Deployed host: the flag is ignored, the (missing) transaction is still looked up on chain.
+    const remote = await call("/order", { kind: "entry" });
+    expect((await call("/pay", { orderId: remote.data.orderId, txId: unpaidTx })).status).toBe(202);
+    // Local dev host: the flag skips the chain checks.
+    const { data: order } = await call("/order", { kind: "entry" });
+    const res = await worker.fetch(
+      new Request("http://localhost:5173/api/pay", { method: "POST", headers: { cookie }, body: JSON.stringify({ orderId: order.orderId, txId: unpaidTx }) }) as never,
+      env,
+      { waitUntil: () => {} } as never,
+    );
+    expect(await res.json()).toMatchObject({ tickets: 1 });
+  });
+
+  it("caps verification attempts per game and refuses oversized replays", async () => {
+    await connect();
+    await (await buy("entry")).pay();
+    const { data: game } = await call("/game/start", {});
+    startedMinutesAgo(game.gameId, 5);
+    expect((await call("/score", { gameId: game.gameId, replay: "x".repeat(MAX_REPLAY_CHARS + 1), score: 0 })).status).toBe(413);
+    expect((await call("/score", { gameId: game.gameId, replay: "x".repeat(MAX_REPLAY_CHARS * 2), score: 0 })).status).toBe(413);
+    for (let i = 0; i < MAX_SUBMIT_ATTEMPTS; i++) {
+      expect((await call("/score", { gameId: game.gameId, replay: "garbage", score: 0 })).status).toBe(400);
+    }
+    const run = play(game.seed);
+    expect((await call("/score", { gameId: game.gameId, replay: run.replay, score: run.score })).status).toBe(429);
+  });
+
+  it("rejects a replay over the owned items before simulating it", () => {
+    const run = play(7, 4);
+    const owned = { lives: 3, shield: 0, freeze: 0, surge: 0, speed: 0, magnet: 0, ghosthunt: 0 };
+    expect(verifyReplay(run.replay, { seed: 7, maxFrames: 1e9, owned })).toEqual({ error: "Replay uses more bought lives than owned" });
+    expect(verifyReplay(run.replay, { seed: 8, maxFrames: 1e9, owned: { ...owned, lives: 4 } })).toEqual({ error: "Replay is not from this game" });
+    expect(verifyReplay(run.replay, { seed: 7, maxFrames: 10, owned: { ...owned, lives: 4 } })).toEqual({ error: "Run finished faster than real time" });
+    expect(verifyReplay(run.replay, { seed: 7, maxFrames: 1e9, owned: { ...owned, lives: 4 } })).toMatchObject({ score: run.score });
+  });
+
+  it("expires sessions and cleans up stale rows daily", async () => {
+    await connect();
+    expect((await call("/me")).data).toMatchObject({ address: player.address });
+    await call("/order", { kind: "entry" });
+    await call("/auth/nonce", { address: wallet().address });
+    vi.setSystemTime(new Date(Date.now() + SESSION_TTL_MS + 1000));
+    expect((await call("/me")).data).toMatchObject({ address: null });
+
+    expect(await cleanup(env)).toEqual({ nonces: 1, sessions: 1, orders: 0 });
+    vi.setSystemTime(new Date(Date.now() + 90 * 86_400_000));
+    expect(await cleanup(env)).toEqual({ nonces: 0, sessions: 0, orders: 1 });
+  });
+});
+
+describe("devSkipTxVerification", () => {
+  it("only allows the flag on a local host and never on mainnet", () => {
+    expect(devSkipTxVerification("true", "localhost", "testnet")).toBe(true);
+    expect(devSkipTxVerification("true", "127.0.0.1", "testnet")).toBe(true);
+    expect(devSkipTxVerification("true", "[::1]", "testnet")).toBe(true);
+    expect(devSkipTxVerification("true", "kasman.localhost", "testnet")).toBe(true);
+    expect(devSkipTxVerification("true", "localhost", "mainnet")).toBe(false);
+    expect(devSkipTxVerification("true", "kasman.rosensoft.workers.dev", "testnet")).toBe(false);
+    expect(devSkipTxVerification("true", "localhost.evil.com", "testnet")).toBe(false);
+    expect(devSkipTxVerification("false", "localhost", "testnet")).toBe(false);
+    expect(devSkipTxVerification(undefined, "localhost", "testnet")).toBe(false);
   });
 });

@@ -27,7 +27,7 @@ El dinero **nunca** pasa por Cloudflare: los jugadores pagan desde su wallet dir
 
 ## 2. Requisitos
 
-- **Node.js 24** y **pnpm 11** (nunca npm).
+- **Node.js 24** y **pnpm 11** (nunca npm). Mínimo Node 22.13: los tests usan `node:sqlite` y el `navigator` global, que Node 20 no tiene (`pnpm test` se detiene con un aviso si la versión es antigua). Con nvm-windows: `nvm use 24.14.0` y comprueba con `node -v`.
 - **Rust 1.96** o superior (`cargo`), para la herramienta de contratos.
 - **Git** con rutas largas activadas en Windows: `git config --global core.longpaths true` (el repositorio de Silverscript tiene nombres de archivo muy largos).
 - Cuenta de **Cloudflare** (plan Workers Free es suficiente).
@@ -141,7 +141,15 @@ pnpm exec wrangler d1 execute kasman --remote --file worker/schema.sql
 
    Si una columna ya existe, su `ALTER TABLE` falla con `duplicate column name` y D1 se detiene ahí. Comenta ese `ALTER` en el archivo y vuelve a ejecutarlo: las sentencias `IF NOT EXISTS` (índice `idx_players_x_handle`, índice `orders_month_kind`, tabla `quest_claims`) son idempotentes y se pueden ejecutar siempre.
 
-3. Solo después, `pnpm build` y `pnpm exec wrangler deploy`. Desplegar el Worker antes de la migración rompe las partidas, compras y Quests.
+3. Comprueba `PRAGMA table_info(games);`: si no tiene `attempts`, aplica también `worker/migrations/0002_hardening.sql` (mismo procedimiento: si la columna ya existe, comenta su `ALTER`):
+
+   ```bash
+   pnpm exec wrangler d1 execute kasman --remote --file worker/migrations/0002_hardening.sql
+   ```
+
+   Sin esta columna, `/api/score` falla y no se puede enviar ninguna partida.
+
+4. Solo después, `pnpm build` y `pnpm exec wrangler deploy`. Desplegar el Worker antes de la migración rompe las partidas, compras y Quests.
 
 Nunca ejecutes `DROP TABLE` sobre datos de producción. `schema.sql` todavía contiene `DROP TABLE IF EXISTS stakes` y `rewards`, tablas antiguas reemplazadas por los contratos; no las ejecutes contra una base con datos sin revisarlo antes.
 
@@ -442,7 +450,7 @@ El proyecto **ya viene configurado para testnet-10**: `worker/pools.json` es de 
 DEV_SKIP_TX_VERIFICATION=true
 ```
 
-Esto hace que `verifyPayment` (`worker/index.ts`) acepte cualquier pago sin comprobarlo en cadena — **solo funciona con `wrangler dev` / `pnpm dev` local**, `.dev.vars` nunca se lee en `wrangler deploy`. No lo pongas nunca en `wrangler.jsonc` ni en las variables/secrets de un Worker desplegado: anularía la única prueba de que una entrada, vida o skin se pagó de verdad. Bórralo o ponlo en `false` en cuanto el indexador público vuelva a funcionar.
+Esto hace que `verifyPayment` (`worker/index.ts`) acepte cualquier pago sin comprobarlo en cadena — **solo funciona con `wrangler dev` / `pnpm dev` local**, `.dev.vars` nunca se lee en `wrangler deploy`. Además, el código la **ignora** salvo que la petición vaya a `localhost`, `127.0.0.1`, `[::1]` o `*.localhost` y la red de `pools.json` no sea `mainnet` (`devSkipTxVerification`); si aparece en un Worker desplegado, se ignora y deja un error en los logs (`wrangler tail`). No lo pongas nunca en `wrangler.jsonc` ni en las variables/secrets de un Worker desplegado: anularía la única prueba de que una entrada, vida o skin se pagó de verdad. Bórralo o ponlo en `false` en cuanto el indexador público vuelva a funcionar.
 
 Hay dos formas de probar: **en tu ordenador** (recomendado primero; no necesitas Cloudflare) o **desplegado en Cloudflare**.
 
@@ -551,7 +559,9 @@ Para pasar después a mainnet, usa una **base de datos D1 nueva** (no mezcles ju
 - [ ] Clave del oráculo **nueva**, generada y guardada fuera del repositorio, con copia de seguridad.
 - [ ] `worker/pools.json` regenerado con `mainnet` y la clave pública nueva.
 - [ ] `KASPA_API` = `https://api.kaspa.org` en `wrangler.jsonc`.
-- [ ] `DEV_SKIP_TX_VERIFICATION` no existe en `wrangler.jsonc` ni en los secrets del Worker desplegado (solo debe vivir en tu `.dev.vars` local; ver sección 9).
+- [ ] `DEV_SKIP_TX_VERIFICATION` no existe en `wrangler.jsonc` ni en los secrets del Worker desplegado (solo debe vivir en tu `.dev.vars` local; ver sección 9). Compruébalo con `pnpm exec wrangler secret list` y en el panel: Workers & Pages → kasman → Settings → Variables and Secrets.
+- [ ] Migración `worker/migrations/0002_hardening.sql` aplicada (columna `games.attempts` e índices de limpieza).
+- [ ] Cron diario de limpieza y límites de peticiones (`triggers` y `ratelimits` en `wrangler.jsonc`) visibles en el panel tras desplegar.
 - [ ] Base de datos D1 de producción creada y con el esquema aplicado.
 - [ ] Dominio propio asignado.
 - [ ] Pruebas completas en testnet: pago de entrada, vidas, skin, partida, ranking y **un payout real**.

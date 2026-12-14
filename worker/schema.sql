@@ -17,6 +17,9 @@ CREATE TABLE IF NOT EXISTS sessions (
   address TEXT NOT NULL,
   created_at INTEGER NOT NULL
 );
+-- The daily cron (worker/index.ts cleanup) deletes expired nonces/sessions by age.
+CREATE INDEX IF NOT EXISTS nonces_created ON nonces (created_at);
+CREATE INDEX IF NOT EXISTS sessions_created ON sessions (created_at);
 -- One row per purchase. `pool` is the month's covenant address the payment must reach.
 CREATE TABLE IF NOT EXISTS orders (
   id TEXT PRIMARY KEY,
@@ -33,6 +36,8 @@ CREATE TABLE IF NOT EXISTS orders (
 );
 -- Counts paid entries per month for the Leaderboard's games-goal progress (worker/index.ts paidGamesCount).
 CREATE INDEX IF NOT EXISTS orders_month_kind ON orders (month, kind, paid_at);
+-- The daily cron deletes unpaid orders older than 90 days.
+CREATE INDEX IF NOT EXISTS orders_unpaid_created ON orders (created_at) WHERE paid_at IS NULL;
 -- Tickets, lives and shards (Puzzle Shards, spent crafting Chests) are counters; skins are rows
 -- with qty 1; potions are counters by item (one row per potion id). Nothing grants shards yet.
 CREATE TABLE IF NOT EXISTS inventory (
@@ -50,6 +55,8 @@ CREATE TABLE IF NOT EXISTS games (
   started_at INTEGER NOT NULL,
   submitted_at INTEGER,
   submit_token TEXT,
+  -- /api/score verification attempts so far (capped by MAX_SUBMIT_ATTEMPTS in worker/index.ts).
+  attempts INTEGER NOT NULL DEFAULT 0,
   month TEXT,
   score INTEGER,
   level INTEGER,
