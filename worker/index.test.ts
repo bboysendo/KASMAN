@@ -536,6 +536,32 @@ describe("worker", () => {
     expect((await call("/pool?month=2027-01")).data).toMatchObject({ version: 2, address: POOLS["2027-01"] });
   });
 
+  it("PAYOUTS_ENABLED only flags the settlement: off unless exactly \"true\", same data either way", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    seedMonth("2027-01", 3, 300);
+    const settle = async () => (await call("/month/2027-01/settlement")).data as Record<string, unknown>;
+    const pool = async () => (await call("/pool?month=2027-01")).data;
+
+    // Default (unset, like a Worker deployed without the var) and every non-"true" value: off, with a log line.
+    const off = await settle();
+    expect(off).toMatchObject({ payoutsEnabled: false, action: "payout", version: 2 });
+    for (const value of ["false", "TRUE", "1", " true", ""]) {
+      env.PAYOUTS_ENABLED = value;
+      expect(await settle(), value).toMatchObject({ payoutsEnabled: false });
+    }
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining("payouts disabled"));
+    const poolOff = await pool();
+
+    // "true": the very same settlement and /api/pool, plus payoutsEnabled: true, and no warning.
+    warn.mockClear();
+    env.PAYOUTS_ENABLED = "true";
+    const on = await settle();
+    expect(on).toEqual({ ...off, payoutsEnabled: true });
+    expect(await pool()).toEqual(poolOff);
+    expect(warn).not.toHaveBeenCalled();
+    warn.mockRestore();
+  });
+
   /** An accepted check-in transaction on the fake chain where `owner`'s NFT takes part through stakeUse. */
   const checkInTx = (owner: string, tokenId: number, opts: { mode?: number; keep?: boolean; time?: number } = {}) => {
     const nft = { tokenId, owner: addressPubkey(owner), mode: opts.mode ?? LOCKED, price: 0n };

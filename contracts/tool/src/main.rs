@@ -23,6 +23,8 @@
 //! a settlement that does not match, signs, spends every pool UTXO of that month (v2: payout
 //! 45/27/18 + treasury, or rollover to next month), runs each input through the script engine
 //! locally and only then broadcasts. The oracle key never leaves the operator's machine.
+//! It refuses to do anything unless the settlement says `"payoutsEnabled": true` (the Worker's
+//! `PAYOUTS_ENABLED` switch, wrangler.jsonc `vars`).
 
 // Some builders are only used by the tests.
 #[allow(dead_code)]
@@ -186,13 +188,30 @@ fn fetch_utxos(api: &str, pool: &Address, spk: &ScriptPublicKey) -> Res<Vec<(Tra
         .collect()
 }
 
+/// The Worker's `PAYOUTS_ENABLED` switch, copied into the settlement as `payoutsEnabled`. Anything
+/// but `true` (false, missing in an older settlement.json, a string) stops `payout` before it signs,
+/// so nothing is sent and the pool keeps every UTXO.
+fn check_payouts_enabled(s: &Value) -> Res<()> {
+    if s["payoutsEnabled"].as_bool() == Some(true) {
+        return Ok(());
+    }
+    let month = s["month"].as_str().unwrap_or("?");
+    Err(format!(
+        "payouts are disabled for {month}: settlement.payoutsEnabled is {} (Worker PAYOUTS_ENABLED is not \"true\"). \
+         Nothing was signed or sent. Set PAYOUTS_ENABLED to \"true\", redeploy, download a fresh settlement and retry.",
+        s.get("payoutsEnabled").map_or("missing".to_string(), |v| v.to_string())
+    ))
+}
+
 fn payout(net: &str, api: &str, settlement_path: &str) -> Res<()> {
     let (prefix, params) = network(net)?;
+    let s: Value = serde_json::from_str(&std::fs::read_to_string(settlement_path).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    // First of all: no key is read, nothing is signed or sent while the Worker's switch is off.
+    check_payouts_enabled(&s)?;
     let key = SecretKey::from_slice(&unhex(&std::env::var("ORACLE_KEY").map_err(|_| "set ORACLE_KEY")?)?).map_err(|e| e.to_string())?;
     let kp = Keypair::from_secret_key(secp256k1::SECP256K1, &key);
     let oracle = kp.x_only_public_key().0.serialize();
 
-    let s: Value = serde_json::from_str(&std::fs::read_to_string(settlement_path).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
     let month = month_id(str_field(&s, "month")?)?;
     let root = unhex32(str_field(&s, "root")?)?;
     let version = s["version"].as_u64().unwrap_or(1);
@@ -429,6 +448,19 @@ fn unhex32(s: &str) -> Res<[u8; 32]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn payout_needs_payouts_enabled() {
+        assert!(check_payouts_enabled(&json!({ "month": "2027-01", "payoutsEnabled": true })).is_ok());
+        for s in [
+            json!({ "month": "2027-01", "payoutsEnabled": false }),
+            json!({ "month": "2027-01" }),
+            json!({ "month": "2027-01", "payoutsEnabled": "true" }),
+        ] {
+            let e = check_payouts_enabled(&s).unwrap_err();
+            assert!(e.contains("payouts are disabled for 2027-01") && e.contains("Nothing was signed"), "{e}");
+        }
+    }
 
     #[test]
     fn month_id_is_yyyymm() {

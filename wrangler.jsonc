@@ -9,7 +9,11 @@
   },
   "vars": {
     // Must be the network of worker/pools.json. Mainnet: https://api.kaspa.org
-    "KASPA_API": "https://api-tn10.kaspa.org"
+    "KASPA_API": "https://api-tn10.kaspa.org",
+    // Payout switch: only "true" lets `kasman-pool payout` sign a settlement (payout or rollover).
+    // Copied into /api/month/:m/settlement as `payoutsEnabled`; nothing else depends on it.
+    // A dashboard change is overwritten by the next `wrangler deploy`: change it here.
+    "PAYOUTS_ENABLED": "false"
   },
   "d1_databases": [
     // Created with `pnpm exec wrangler d1 create kasman` (WEUR).

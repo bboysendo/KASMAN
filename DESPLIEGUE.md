@@ -191,6 +191,7 @@ Nunca ejecutes `DROP TABLE` sobre datos de producción. `schema.sql` todavía co
   - testnet-10: `https://api-tn10.kaspa.org`
   - mainnet: `https://api.kaspa.org`
 - El Durable Object `Verifier` se crea solo al desplegar (migración `v1`). No añadas `limits.cpu_ms`: es solo para el plan de pago.
+- `PAYOUTS_ENABLED`: interruptor de los repartos (sección 7.0). Por defecto `"false"`. Solo afecta a `kasman-pool payout`; el juego, la tienda, el ranking y `/api/pool` funcionan igual con cualquier valor.
 
 ### 5.4. Desplegar
 
@@ -243,7 +244,18 @@ cd contracts/tool && cargo test
 
 ## 7. Operación: pagar el bote
 
-El pago es **manual**: tú decides cuándo. El contrato no bloquea el dinero hasta fin de mes.
+El pago es **manual**: tú decides cuándo. El contrato no bloquea el dinero hasta fin de mes. El cron diario (`17 3 * * *`) **no paga nada**: solo borra nonces y sesiones caducados y pedidos sin pagar de más de 90 días.
+
+### 7.0. Interruptor `PAYOUTS_ENABLED`
+
+`wrangler.jsonc` → `vars` → `"PAYOUTS_ENABLED": "false"` (valor por defecto). El Worker copia el interruptor en el settlement como `"payoutsEnabled": true|false`, y `kasman-pool payout` **se niega a hacer nada** (ni reparto ni rollover) si no ve `true`. Se para antes de leer `ORACLE_KEY`: no firma, no envía y el bote conserva todo su KAS. Un `settlement.json` antiguo, sin el campo, también se rechaza.
+
+- Solo la cadena exacta `"true"` lo activa (`"TRUE"`, `"1"` o una variable ausente cuentan como apagado).
+- Con el interruptor apagado, `/api/month/<mes>/settlement` sigue respondiendo con los mismos datos (para revisarlos) y deja un aviso `payouts disabled` en `wrangler tail`.
+- **Para activarlo:** cambia a `"PAYOUTS_ENABLED": "true"` en `wrangler.jsonc`, `pnpm build` y `pnpm exec wrangler deploy`. Si lo cambias en el panel (Workers & Pages → kasman → Settings → Variables and Secrets), funciona al momento, pero **el siguiente `wrangler deploy` lo vuelve a poner como esté en `wrangler.jsonc`**.
+- Descarga siempre el settlement **después** de cambiar el interruptor: el valor queda grabado en el archivo en el momento de la descarga.
+- Es un seguro contra un reparto por error, no un control de acceso: el contrato no conoce el interruptor, y quien tenga `ORACLE_KEY` podría editar el archivo. La clave sigue siendo lo que protege el bote.
+- Tampoco frena `node scripts/broadcast.mjs contracts/tool/payout-txs.json`, que reenvía transacciones **ya firmadas** (solo existen si `payout` llegó a firmar con el interruptor encendido).
 
 1. Descarga el resultado del mes:
 
@@ -251,7 +263,7 @@ El pago es **manual**: tú decides cuándo. El contrato no bloquea el dinero has
    curl https://<tu-dominio>/api/month/2027-01/settlement > settlement.json
    ```
 
-   Siempre contiene `version` (1 o 2), `pool` (dirección del bote de ese mes), `root` (huella SHA-256 del ranking), `paidGames`/`gamesGoal` (entradas de 1 KAS pagadas este mes frente a `GAMES_GOAL`, `src/lib/prices.ts`, hoy 300), `rollover` (`true` si nadie jugó **o** si el mes no llegó a `gamesGoal`) y `rolloverTo` (bote del mes siguiente).
+   Siempre contiene `version` (1 o 2), `payoutsEnabled` (sección 7.0: tiene que ser `true` para pagar), `pool` (dirección del bote de ese mes), `root` (huella SHA-256 del ranking), `paidGames`/`gamesGoal` (entradas de 1 KAS pagadas este mes frente a `GAMES_GOAL`, `src/lib/prices.ts`, hoy 300), `rollover` (`true` si nadie jugó **o** si el mes no llegó a `gamesGoal`) y `rolloverTo` (bote del mes siguiente).
 
    - **v1** (meses anteriores a `v2From`): `winner` = el nº 1, o `rolloverTo` si hay rollover. Todo va a esa dirección.
    - **v2**: `action` = `"payout"` o `"rollover"`, `treasury` y `recipients` (puestos 1 a 3 con `address` y `bps` 4500/2700/1800). Un puesto sin jugador lleva `address: null`: su parte va al bote del mes siguiente. Con `rollover` el bote entero (menos la comisión) pasa al mes siguiente **sin** el 10 % de tesorería.
@@ -541,7 +553,7 @@ Es la prueba más importante: **todavía no se ha hecho nunca contra un nodo rea
    cargo build --release
    ```
 
-2. Descarga el resultado del mes en curso (con `pnpm dev` en marcha):
+2. Descarga el resultado del mes en curso (con `pnpm dev` en marcha). En local, activa antes el interruptor (sección 7.0) añadiendo `PAYOUTS_ENABLED=true` a tu `.dev.vars` y reiniciando `pnpm dev`; si no, `payout` dirá `payouts are disabled`:
 
    ```bash
    curl http://localhost:5173/api/month/2026-09/settlement > settlement.json
@@ -608,6 +620,7 @@ Para pasar después a mainnet, usa una **base de datos D1 nueva** (no mezcles ju
 - [ ] `src/lib/onchain.json` de mainnet con la misma tesorería de botes (`poolTreasurySpk`) y `pnpm test` en verde (`worker/covenant.test.ts`).
 - [ ] `POOL_V2_FROM` (`src/lib/prices.ts`) igual al `v2From` de `pools.json`.
 - [ ] `KASPA_API` = `https://api.kaspa.org` en `wrangler.jsonc`.
+- [ ] `PAYOUTS_ENABLED` en `"false"` hasta que quieras pagar el primer mes (sección 7.0); ponlo en `"true"` y redespliega solo para pagar.
 - [ ] `DEV_SKIP_TX_VERIFICATION` no existe en `wrangler.jsonc` ni en los secrets del Worker desplegado (solo debe vivir en tu `.dev.vars` local; ver sección 9). Compruébalo con `pnpm exec wrangler secret list` y en el panel: Workers & Pages → kasman → Settings → Variables and Secrets.
 - [ ] Migración `worker/migrations/0002_hardening.sql` aplicada (columna `games.attempts` e índices de limpieza).
 - [ ] Cron diario de limpieza y límites de peticiones (`triggers` y `ratelimits` en `wrangler.jsonc`) visibles en el panel tras desplegar.

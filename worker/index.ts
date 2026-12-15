@@ -33,6 +33,14 @@ export interface Env {
    * 127.0.0.1 / [::1] / *.localhost and the pools are not on mainnet.
    */
   DEV_SKIP_TX_VERIFICATION?: string;
+  /**
+   * Payout switch (wrangler.jsonc `vars`, default "false"). Only the exact string "true" turns it
+   * on. The Worker never pays anything itself: this flag is copied into
+   * `/api/month/:m/settlement` as `payoutsEnabled`, and `kasman-pool payout` refuses to sign or
+   * send (payout or rollover) unless it is `true`. Nothing else (game, shop, ranking, /api/pool,
+   * the settlement data itself) depends on it.
+   */
+  PAYOUTS_ENABLED?: string;
   /** Optional rate limiters (wrangler.jsonc `ratelimits`); missing in tests = no limit. */
   AUTH_LIMITER?: Limiter;
   API_LIMITER?: Limiter;
@@ -347,6 +355,9 @@ async function monthExport(env: Env, month: string) {
  * 3 `PAYOUT_PERCENT` + the treasury, and a place nobody took (fewer than 3 players) goes to next
  * month's pool (`address: null`; the tool fills in `rolloverTo`, which it recomputes and checks).
  */
+/** `PAYOUTS_ENABLED` is on only when it is exactly "true": unset, "false" or a typo keep payouts off. */
+export const payoutsEnabled = (env: Pick<Env, "PAYOUTS_ENABLED">) => env.PAYOUTS_ENABLED === "true";
+
 export async function settlement(env: Env, m: string, exported: string) {
   const { rows } = JSON.parse(exported) as { rows: Row[] };
   const paidGames = await paidGamesCount(env, m);
@@ -354,7 +365,9 @@ export async function settlement(env: Env, m: string, exported: string) {
   const rollover = rows.length === 0 || !goalReached;
   const version = poolVersion(m);
   const rolloverTo = poolAddress(nextMonth(m));
-  const common = { month: m, version, pool: poolAddress(m), paidGames, gamesGoal: GAMES_GOAL, goalReached, rollover, rolloverTo, root: await sha256Hex(exported) };
+  const enabled = payoutsEnabled(env);
+  if (!enabled) console.warn(`payouts disabled (PAYOUTS_ENABLED=${JSON.stringify(env.PAYOUTS_ENABLED ?? null)}): settlement ${m} served with payoutsEnabled=false; kasman-pool payout will refuse it`);
+  const common = { month: m, version, pool: poolAddress(m), payoutsEnabled: enabled, paidGames, gamesGoal: GAMES_GOAL, goalReached, rollover, rolloverTo, root: await sha256Hex(exported) };
   if (version === 1) return { ...common, winner: rows[0]?.address ?? rolloverTo };
   return {
     ...common,
