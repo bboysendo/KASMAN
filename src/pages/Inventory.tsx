@@ -10,7 +10,7 @@ import { claim, daaToMs, holdings, onchainReady, rewardTimes, virtualDaa, type H
 import { bonusTokensFor } from "../lib/bonusTokens";
 import { rarityRules } from "../lib/covenant";
 import { getAccount, msUntilPayout } from "../lib/leaderboard";
-import { DAILY_REWARD, FIRST_PLACE_NFT, POTIONS, PRIZE_SPLIT } from "../lib/prices";
+import { DAILY_REWARD, FIRST_PLACE_NFT, POTIONS, PRIZE_SPLIT, currentMonth, paysOnChain } from "../lib/prices";
 import { shortAddress } from "../lib/useWallet";
 import { useLeaderboard } from "../lib/useLeaderboard";
 import { useStore } from "../store";
@@ -175,7 +175,10 @@ export default function Inventory() {
         {Math.round(PRIZE_SPLIT.first * 100)}% to 1st (plus the bonus NFT), {Math.round(PRIZE_SPLIT.second * 100)}% to 2nd,{" "}
         {Math.round(PRIZE_SPLIT.third * 100)}% to 3rd — and {Math.round(PRIZE_SPLIT.treasuryShare * 100)}% goes to game maintenance.{" "}
         {bonusTokensFor().length > 0 && "Bonus tokens of the month split the same 50/30/20 in full. "}
-        Payout is done by hand by the Kasman owner, not automatically. Month closes in {formatWait(msUntilPayout())}.
+        {paysOnChain(currentMonth())
+          ? "When the month closes, the Kasman owner triggers the payout and the pool contract pays the top 3 and maintenance on chain; an unclaimed podium place rolls into next month's pool. "
+          : "Payout is done by hand by the Kasman owner, not automatically. "}
+        Month closes in {formatWait(msUntilPayout())}.
       </p>
 
       <h2 className={`mt-10 ${section}`}>Rewards</h2>

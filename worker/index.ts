@@ -3,14 +3,15 @@
 // Durable Object (verifier.ts).
 //
 // Money never touches this Worker: players pay from their connected wallet straight to the
-// month's KasmanPool covenant address (contracts/KasmanPool.sil, addresses in pools.json). The
-// Worker checks those payments on chain and keeps the leaderboard. The owner pays the winner
-// manually, whenever they choose, with `kasman-pool payout` (contracts/tool) and the offline
-// oracle key, from /api/month/:m/settlement.
+// month's KasmanPool covenant address (contracts/KasmanPool.sil, addresses in pools.json: v2 from
+// `v2From`, older months on contracts/KasmanPool_v1.sil). The Worker checks those payments on
+// chain and keeps the leaderboard. The owner pays out manually, whenever they choose, with
+// `kasman-pool payout` (contracts/tool) and the offline oracle key, from /api/month/:m/settlement:
+// v2 pays the top 3 45/27/18 + the treasury on chain, or rolls the pool into next month's.
 import { FPS } from "../src/game/engine/constants";
 import { SKINS } from "../src/game/render/skins";
 import { LOCKED, config as onchain, hexToBytes, nftRedeem, p2shAddress, parseNft, parsePayload, pushes, schnorrAddress } from "../src/lib/covenant";
-import { CHESTS, ENTRY_FEE_KAS, GAMES_GOAL, LIFE_PACKS, MAX_POTION_ORDER_QTY, POTIONS, QUESTS, X_HANDLE_RE, currentMonth, rarityOf, today } from "../src/lib/prices";
+import { CHESTS, ENTRY_FEE_KAS, GAMES_GOAL, LIFE_PACKS, PAYOUT_PERCENT, MAX_POTION_ORDER_QTY, POTIONS, QUESTS, X_HANDLE_RE, currentMonth, rarityOf, today } from "../src/lib/prices";
 import { verifyWalletSignature } from "./auth";
 import pools from "./pools.json";
 import { MAX_REPLAY_CHARS, type Rejected, type ReplayLimits, type Verified } from "./verifier";
@@ -88,6 +89,15 @@ export async function sha256Hex(text: string) {
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
   return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
+
+/**
+ * KasmanPool version of a month's address: 2 from pools.json `v2From` on (payout to the top 3 +
+ * treasury, contracts/KasmanPool.sil), 1 before it (one output, contracts/KasmanPool_v1.sil).
+ */
+export const poolVersion = (month: string) => (month >= pools.v2From ? 2 : 1);
+
+/** Where the 10 % cut of every v2 payout goes, baked into each v2 pool address (pools.json `treasury`). */
+export const POOL_TREASURY = pools.treasury;
 
 export function poolAddress(month: string) {
   const address = (pools.pools as Record<string, string>)[month];
@@ -328,6 +338,30 @@ async function monthExport(env: Env, month: string) {
     "SELECT id, address, score, level, frames, won FROM games WHERE month = ? AND submitted_at IS NOT NULL ORDER BY id",
   ).bind(month).all();
   return JSON.stringify({ month, pool: poolAddress(month), rows, games });
+}
+
+/**
+ * What `kasman-pool payout` signs for month `m` (`exported` = its /export, hashed into `root`).
+ * No verified game, or the month closed short of the games goal: the whole pool rolls into next
+ * month's pool (v2: no treasury cut). Otherwise v1 pays everything to the winner; v2 pays the top
+ * 3 `PAYOUT_PERCENT` + the treasury, and a place nobody took (fewer than 3 players) goes to next
+ * month's pool (`address: null`; the tool fills in `rolloverTo`, which it recomputes and checks).
+ */
+export async function settlement(env: Env, m: string, exported: string) {
+  const { rows } = JSON.parse(exported) as { rows: Row[] };
+  const paidGames = await paidGamesCount(env, m);
+  const goalReached = paidGames >= GAMES_GOAL;
+  const rollover = rows.length === 0 || !goalReached;
+  const version = poolVersion(m);
+  const rolloverTo = poolAddress(nextMonth(m));
+  const common = { month: m, version, pool: poolAddress(m), paidGames, gamesGoal: GAMES_GOAL, goalReached, rollover, rolloverTo, root: await sha256Hex(exported) };
+  if (version === 1) return { ...common, winner: rows[0]?.address ?? rolloverTo };
+  return {
+    ...common,
+    action: rollover ? "rollover" : "payout",
+    treasury: POOL_TREASURY,
+    recipients: rollover ? [] : PAYOUT_PERCENT.map((pct, i) => ({ rank: i + 1, address: rows[i]?.address ?? null, bps: pct * 100 })),
+  };
 }
 
 async function signIn(env: Env, body: Record<string, unknown>) {
@@ -591,30 +625,18 @@ async function handle(req: Request, env: Env): Promise<Response> {
     if (!res.ok) throw new HttpError(502, `Kaspa API error ${res.status}`);
     const { balance } = (await res.json()) as { balance: number };
     return json(
-      { month, address: poolAddress(month), kas: balance / SOMPI, paidGames, gamesGoal: GAMES_GOAL },
+      { month, address: poolAddress(month), version: poolVersion(month), kas: balance / SOMPI, paidGames, gamesGoal: GAMES_GOAL },
       { headers: { "cache-control": "public, max-age=30" } },
     );
   }
 
-  // Available any time: the owner decides when to pay the winner.
+  // Available any time: the owner decides when to pay out.
   const month = path.match(/^\/api\/month\/(\d{4}-\d{2})\/(export|settlement)$/);
   if (month && req.method === "GET") {
     const [, m, what] = month;
     const exported = await monthExport(env, m);
     if (what === "export") return new Response(exported, { headers: { "content-type": "application/json" } });
-    const winner = (JSON.parse(exported) as { rows: Row[] }).rows[0]?.address;
-    const paidGames = await paidGamesCount(env, m);
-    const goalReached = paidGames >= GAMES_GOAL;
-    // No verified game, or the month closed short of the games goal: the pool can roll into next month's pool.
-    return json({
-      month: m,
-      winner: winner ?? poolAddress(nextMonth(m)),
-      paidGames,
-      gamesGoal: GAMES_GOAL,
-      goalReached,
-      rollover: !winner || !goalReached,
-      root: await sha256Hex(exported),
-    });
+    return json(await settlement(env, m, exported));
   }
 
   throw new HttpError(404, "Not found");

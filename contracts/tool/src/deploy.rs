@@ -194,12 +194,13 @@ pub fn deploy(
     params: &Params,
     deployer: &Keypair,
     funding: (TransactionOutpoint, UtxoEntry),
-    treasury_owner: [u8; 32],
+    treasury: [u8; 32],
     oracle: [u8; 32],
+    pool_treasury: &ScriptPublicKey,
 ) -> Res<Deployment> {
     let me = deployer.x_only_public_key().0.serialize();
     let change_spk = pay_to_address_script(&Address::new(prefix, Version::PubKey, &me));
-    let collection = Collection { treasury_hash: treasury_hash(treasury_owner)?, mint_price: MINT_PRICE, max_supply: MAX_NFTS, daa_per_day: DAA_PER_DAY };
+    let collection = Collection { treasury_hash: treasury, mint_price: MINT_PRICE, max_supply: MAX_NFTS, daa_per_day: DAA_PER_DAY };
 
     // Each genesis spends the previous transaction's change; the fee comes out of the change.
     let with_fee = |mut b: Built, change: usize, sign: &[usize], deployer: &Keypair| -> Res<Built> {
@@ -226,7 +227,7 @@ pub fn deploy(
     let tx1 = with_fee(tx1, 1, &[0], deployer)?;
 
     // 2. Rewards ledger root.
-    let rewards = Rewards::new(oracle, collection, nft_covid)?;
+    let rewards = Rewards::new(oracle, pool_treasury, collection, nft_covid)?;
     let root_record = Record { root: true, owner: [0; 32], points: 0, last_claim_daa: 0 };
     let rewards_artifact = rewards.compile(root_record)?;
     let (rewards_out, rewards_covid) = genesis_output(&rewards_artifact, tx1.out(1));
@@ -293,7 +294,7 @@ pub fn deploy(
     )?;
     let states = ArtifactValue::Array(vec![kcc20_state(vec![0; 32], IDENTIFIER_COVENANT_ID, 0, true), kcc20_state(vec![0; 32], IDENTIFIER_PUBKEY, 0, false)]);
     let kcc20_transfer = decl_selector(&branch, "transfer", &[states, vec![0u8; 65].into(), ArtifactValue::Byte(0)])?;
-    let treasury_spk = pay_to_script_hash_script(&bytecode(&treasury(treasury_owner)?));
+    let treasury_spk = pay_to_address_script(&Address::new(prefix, Version::ScriptHash, &treasury));
 
     let config = json!({
         "network": network,
@@ -311,6 +312,10 @@ pub fn deploy(
         "walletBudget": WALLET_BUDGET,
         "rootOwner": hex(&me),
         "treasurySpk": hex(treasury_spk.script()),
+        // KasmanPool v2 treasury the rewards ledger's pool template was built with (= pools.json `treasury`).
+        "poolTreasurySpk": hex(pool_treasury.script()),
+        // KasmanPool v2 redeem script around its 3-byte month push (tests rebuild pools.json from it).
+        "poolTemplate": { "prefix": hex(&rewards.pool_prefix), "suffix": hex(&rewards.pool_suffix) },
         "nft": { "covid": nft_covid.to_string(), "template": template_json(&nft_artifact), "entries": nft_entries },
         "rewards": {
             "covid": rewards_covid.to_string(),

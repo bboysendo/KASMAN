@@ -9,7 +9,7 @@ import { createGame, step, tileOf } from "../src/game/engine/game";
 import { W, mazeFor } from "../src/game/engine/map";
 import { createRecorder, encodeReplay } from "../src/game/engine/replay";
 import { FREE, LOCKED, addressPubkey, config, entrySigscript, nftRedeem, p2shAddress, pushInt } from "../src/lib/covenant";
-import { MAX_POTION_ORDER_QTY, POTION_PRICE, QUESTS } from "../src/lib/prices";
+import { MAX_POTION_ORDER_QTY, POOL_V2_FROM, POTION_PRICE, QUESTS } from "../src/lib/prices";
 import { schnorrAddress } from "./auth";
 import worker, { MAX_SUBMIT_ATTEMPTS, SESSION_TTL_MS, cleanup, devSkipTxVerification, orderPayload, type Env } from "./index";
 import pools from "./pools.json";
@@ -147,7 +147,8 @@ function wallet() {
 }
 
 const MONTH = "2026-10";
-const POOL = (pools.pools as Record<string, string>)[MONTH];
+const POOLS = pools.pools as Record<string, string>;
+const POOL = POOLS[MONTH];
 const SOMPI = 100_000_000;
 const hex = (text: string) => [...new TextEncoder().encode(text)].map((b) => b.toString(16).padStart(2, "0")).join("");
 
@@ -468,6 +469,71 @@ describe("worker", () => {
     }
     expect((await call("/pool")).data).toMatchObject({ paidGames: 300 });
     expect((await call(`/month/${MONTH}/settlement`)).data).toMatchObject({ winner: player.address, goalReached: true, rollover: false });
+  });
+
+  /** Fills `month` with `players` ranked rows (best first) and `paid` paid entries, straight in D1. */
+  const seedMonth = (month: string, players: number, paid: number) => {
+    const addresses = Array.from({ length: players }, (_, i) => `kaspatest:qsynthetic${month}x${i}`);
+    addresses.forEach((address, i) =>
+      db
+        .prepare("INSERT INTO monthly (month, address, total, games, best_score, best_level, best_frames, best_score_frames) VALUES (?, ?, ?, 1, ?, 1, NULL, 600)")
+        .run(month, address, 1000 - i, 1000 - i),
+    );
+    for (let i = 0; i < paid; i++) {
+      db.prepare(
+        "INSERT INTO orders (id, address, kind, item, qty, sompi, pool, month, created_at, tx_id, paid_at) VALUES (?, ?, 'entry', '', 1, ?, ?, ?, ?, ?, ?)",
+      ).run(`${month}-${i}`, player.address, SOMPI, POOLS[month], month, Date.now(), `tx-${month}-${i}`, Date.now());
+    }
+    return addresses;
+  };
+
+  it("v2 months pay the top 3 45/27/18 plus the treasury, and unfilled places roll into next month's pool", async () => {
+    const settle = async (m: string) => (await call(`/month/${m}/settlement`)).data as Record<string, unknown>;
+    const ranks = (addresses: (string | null)[]) => addresses.map((address, i) => ({ rank: i + 1, address, bps: [4500, 2700, 1800][i] }));
+    expect(pools.v2From).toBe("2027-01");
+    expect(POOL_V2_FROM, "the web's copy of v2From").toBe(pools.v2From);
+
+    // 4 players, goal reached: the 4th gets nothing, the treasury is pools.json's, next month is the fallback.
+    const four = seedMonth("2027-01", 4, 300);
+    const s = await settle("2027-01");
+    expect(s).toMatchObject({
+      version: 2,
+      action: "payout",
+      pool: POOLS["2027-01"],
+      treasury: pools.treasury,
+      rolloverTo: POOLS["2027-02"],
+      goalReached: true,
+      rollover: false,
+      recipients: ranks(four.slice(0, 3)),
+    });
+    expect(s).not.toHaveProperty("winner");
+    const exported = await worker.fetch(new Request("https://kasman.test/api/month/2027-01/export") as never, env, {} as never);
+    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(await exported.text()));
+    expect(Buffer.from(digest).toString("hex")).toBe(s.root);
+
+    // Fewer than 3 players: their places are left to next month's pool (address null).
+    const two = seedMonth("2027-02", 2, 300);
+    expect(await settle("2027-02")).toMatchObject({ action: "payout", recipients: ranks([two[0], two[1], null]), rolloverTo: POOLS["2027-03"] });
+    const one = seedMonth("2027-03", 1, 300);
+    expect(await settle("2027-03")).toMatchObject({ action: "payout", recipients: ranks([one[0], null, null]) });
+
+    // Goal reached but no verified game, or goal missed: everything rolls over, no recipients.
+    seedMonth("2027-04", 0, 300);
+    expect(await settle("2027-04")).toMatchObject({ action: "rollover", rollover: true, recipients: [], rolloverTo: POOLS["2027-05"] });
+    seedMonth("2027-05", 3, 299);
+    expect(await settle("2027-05")).toMatchObject({ action: "rollover", goalReached: false, recipients: [] });
+  });
+
+  it("keeps v1 months (before v2From) on the single-output settlement, rolling December into January's v2 pool", async () => {
+    expect(await call("/month/2026-12/settlement").then((r) => r.data)).toMatchObject({
+      version: 1,
+      pool: POOLS["2026-12"],
+      rollover: true,
+      winner: POOLS["2027-01"],
+      rolloverTo: POOLS["2027-01"],
+    });
+    expect((await call("/pool?month=2026-12")).data).toMatchObject({ version: 1 });
+    expect((await call("/pool?month=2027-01")).data).toMatchObject({ version: 2, address: POOLS["2027-01"] });
   });
 
   /** An accepted check-in transaction on the fake chain where `owner`'s NFT takes part through stakeUse. */

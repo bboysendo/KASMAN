@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 
 use kaspa_consensus_core::Hash;
-use kaspa_consensus_core::tx::{CovenantBinding, TransactionOutput};
+use kaspa_consensus_core::tx::{CovenantBinding, ScriptPublicKey, TransactionOutput};
 use kaspa_txscript::script_builder::ScriptBuilder;
 use kaspa_txscript::{EngineFlags, pay_to_script_hash_script};
 use silverscript_abi::{ArtifactValue, SilAbiArtifact, encode_contract_covenant_decl_sig_script, encode_contract_entry_sig_script};
@@ -16,7 +16,6 @@ const NFT_SOURCE: &str = include_str!("../../KasmanNFT.sil");
 const MINTER_SOURCE: &str = include_str!("../../DailyMinter.sil");
 const TREASURY_SOURCE: &str = include_str!("../../Treasury.sil");
 const REWARDS_SOURCE: &str = include_str!("../../KasmanRewards.sil");
-const POOL_SOURCE: &str = include_str!("../../KasmanPool.sil");
 
 pub const SOMPI_PER_KAS: i64 = 100_000_000;
 /// KASMAN has 7 decimals: 100 billion tokens = 10^18 base units, inside Kaspa's int64 range.
@@ -166,21 +165,18 @@ pub fn kcc20_state(owner: Vec<u8>, identifier_type: u8, amount: i64, is_minter: 
     ])
 }
 
-fn pool(oracle: [u8; 32], month: i64) -> Res<SilAbiArtifact> {
-    compile(POOL_SOURCE, vec![oracle.to_vec().into(), month.into()])
+/// KasmanPool (v2) redeem script of `month` (YYYYMM).
+pub fn pool_script(oracle: [u8; 32], treasury: &ScriptPublicKey, month: i64) -> Res<Vec<u8>> {
+    crate::pool::Pool::v2(oracle, month, treasury.clone()).redeem()
 }
 
-/// KasmanPool redeem script of `month` (YYYYMM).
-pub fn pool_script(oracle: [u8; 32], month: i64) -> Res<Vec<u8>> {
-    Ok(bytecode(&pool(oracle, month)?))
-}
-
-/// KasmanPool's redeem script around its `month` push: prefix (ending with the 3-byte push
-/// opcode) and suffix. KasmanRewards rebuilds pool addresses from them.
-pub fn pool_template(oracle: [u8; 32]) -> Res<(Vec<u8>, Vec<u8>)> {
-    let (a, b) = (pool_script(oracle, 202610)?, pool_script(oracle, 202611)?);
+/// KasmanPool's (v2) redeem script around its `month` push: prefix (ending with the 3-byte push
+/// opcode) and suffix. KasmanRewards rebuilds pool addresses from them, so it only knows v2
+/// pools: entries paid to a v1 month do not count as reward days.
+pub fn pool_template(oracle: [u8; 32], treasury: &ScriptPublicKey) -> Res<(Vec<u8>, Vec<u8>)> {
+    let (a, b) = (pool_script(oracle, treasury, 202610)?, pool_script(oracle, treasury, 202611)?);
     let at = a.iter().zip(&b).position(|(x, y)| x != y).ok_or("pool scripts do not differ by month")?;
-    if at == 0 || a[at - 1] != 3 || a[at..at + 3] != [0x72, 0x17, 0x03] {
+    if at == 0 || a[at - 1] != 3 || a[at..at + 3] != [0x72, 0x17, 0x03] || a.len() != b.len() || a[at + 3..] != b[at + 3..] {
         return Err("unexpected month encoding in KasmanPool".into());
     }
     Ok((a[..at].to_vec(), a[at + 3..].to_vec()))
@@ -206,8 +202,8 @@ pub struct Rewards {
 }
 
 impl Rewards {
-    pub fn new(oracle: [u8; 32], collection: Collection, nft_covid: Hash) -> Res<Self> {
-        let (pool_prefix, pool_suffix) = pool_template(oracle)?;
+    pub fn new(oracle: [u8; 32], pool_treasury: &ScriptPublicKey, collection: Collection, nft_covid: Hash) -> Res<Self> {
+        let (pool_prefix, pool_suffix) = pool_template(oracle, pool_treasury)?;
         Ok(Rewards { pool_prefix, pool_suffix, entry_price: ENTRY_PRICE, nft_covid, collection })
     }
 
@@ -580,6 +576,7 @@ mod tests {
     /// The rewards ledger (root genesis) on top of the NFT world, paying to `oracle`'s pools.
     struct Ledger {
         oracle: [u8; 32],
+        pool_treasury: ScriptPublicKey,
         rewards: Rewards,
         covid: Hash,
         root: Record,
@@ -591,7 +588,8 @@ mod tests {
 
     fn ledger(w: &World) -> Ledger {
         let oracle = xonly(&key());
-        let rewards = Rewards::new(oracle, w.collection, w.nft_covid).unwrap();
+        let pool_treasury = pay_to_script_hash_script(&bytecode(&treasury(xonly(&w.admin)).unwrap()));
+        let rewards = Rewards::new(oracle, &pool_treasury, w.collection, w.nft_covid).unwrap();
         let root = Record { root: true, owner: [0; 32], points: 0, last_claim_daa: 0 };
         let output = TransactionOutput { value: 1_000, script_public_key: pay_to_script_hash_script(&bytecode(&rewards.compile(root).unwrap())), covenant: None };
         let covid = covenant_id(outpoint(4), std::iter::once((0, &output)));
@@ -600,7 +598,7 @@ mod tests {
             vec![TransactionOutput { covenant: Some(CovenantBinding { authorizing_input: 0, covenant_id: covid }), ..output }],
             vec![plain_utxo(2_000)],
         );
-        Ledger { oracle, rewards, covid, root, root_tx }
+        Ledger { oracle, pool_treasury, rewards, covid, root, root_tx }
     }
 
     fn record(owner: [u8; 32], points: i64, last_claim_daa: i64) -> Record {
@@ -608,7 +606,7 @@ mod tests {
     }
 
     fn pool_output(l: &Ledger, month: i64, paid: i64) -> TransactionOutput {
-        TransactionOutput::new(paid as u64, pay_to_script_hash_script(&pool_script(l.oracle, month).unwrap()))
+        TransactionOutput::new(paid as u64, pay_to_script_hash_script(&pool_script(l.oracle, &l.pool_treasury, month).unwrap()))
     }
 
     /// A UTXO of `covid` holding `rec`, as if earlier transactions had made it.

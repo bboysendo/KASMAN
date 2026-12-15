@@ -166,7 +166,8 @@ export const getMonthlyLeaderboard = (fresh = false, month?: string) => {
 export const getPrizePool = () => api<{ kas: number }>("/pool").then((r) => r.kas);
 
 /** A month's pool balance and paid-entry progress toward `GAMES_GOAL` (prices.ts). */
-export interface PoolStatus { kas: number; paidGames: number; gamesGoal: number }
+/** `version`: 2 = the pool contract pays the top 3 + treasury on chain, 1 = one address, split by hand. */
+export interface PoolStatus { kas: number; paidGames: number; gamesGoal: number; version: 1 | 2 }
 export const getPoolStatus = (month?: string) => api<PoolStatus>(`/pool${month ? `?month=${month}` : ""}`);
 
 /**

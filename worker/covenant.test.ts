@@ -25,6 +25,7 @@ import {
   recordState,
   schnorrAddress,
 } from "../src/lib/covenant";
+import pools from "./pools.json";
 
 // Vectors printed by silverscript 3ed9733 (contracts/tool) for the same values.
 const b = (byte: number) => new Uint8Array(32).fill(byte);
@@ -87,6 +88,25 @@ describe("covenant encoding", () => {
     const xOnly = hexToBytes(key.toKeypair().xOnlyPublicKey as string);
     expect(schnorrAddress("kaspatest", xOnly)).toBe(address);
     expect(bytesToHex(addressPubkey(address))).toBe(bytesToHex(xOnly));
+  });
+
+  // pools.json (Worker: where players pay) and onchain.json (rewards ledger: which pools count as
+  // entries) must come from the same oracle and treasury, or entries stop counting as reward days.
+  it("rebuilds every v2 pool address in pools.json from onchain.json's pool template and treasury", () => {
+    kaspa.initSync({ module: readFileSync(new URL("../vendor/kaspa/kaspa_bg.wasm", import.meta.url)) });
+    const prefix = pools.network === "mainnet" ? "kaspa" : "kaspatest";
+    expect(kaspa.payToAddressScript(pools.treasury).script).toBe(config.poolTreasurySpk);
+    const month3 = (m: string) => {
+      const id = Number(m.replace("-", ""));
+      return new Uint8Array([id & 0xff, (id >> 8) & 0xff, id >> 16]);
+    };
+    const redeem = (m: string) => concat(hexToBytes(config.poolTemplate.prefix), month3(m), hexToBytes(config.poolTemplate.suffix));
+    const months = Object.entries(pools.pools as Record<string, string>);
+    expect(months.filter(([m]) => m >= pools.v2From).length).toBeGreaterThan(0);
+    for (const [m, address] of months) {
+      if (m >= pools.v2From) expect(p2shAddress(prefix, redeem(m)), m).toBe(address);
+      else expect(p2shAddress(prefix, redeem(m)), `${m} stays on v1`).not.toBe(address);
+    }
   });
 
   it("round-trips payloads", () => {

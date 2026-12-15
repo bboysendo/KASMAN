@@ -114,9 +114,10 @@ export const BBOYSENDO_X_URL = "https://x.com/BboySendo";
 export const X_HANDLE_RE = /^\w{1,15}$/;
 
 /**
- * How the monthly pool is meant to split when the owner pays it out. Display only: the
- * KasmanPool covenant still pays a single address per month (`contracts/KasmanPool.sil`,
- * `tx.outputs.length == 1`), so the owner distributes 2nd/3rd manually after withdrawing.
+ * How the monthly pool splits. From `worker/pools.json` `v2From` (2027-01) the KasmanPool v2
+ * covenant enforces it on chain (`contracts/KasmanPool.sil`): `PAYOUT_PERCENT` of everything paid
+ * out to 1st/2nd/3rd, the treasury keeps the rest. Older months (v1) pay one address and the
+ * owner splits by hand. Bonus tokens (`src/lib/bonusTokens.ts`) are always paid by hand.
  */
 export const PRIZE_SPLIT = {
   /** Of the total pool, kept for game upkeep. */
@@ -127,16 +128,32 @@ export const PRIZE_SPLIT = {
   third: 0.2,
 } as const;
 
-/** KAS amounts by rank (plus the treasury cut) for a given total pool balance. */
+/** First month paid by KasmanPool v2 on chain; must equal `worker/pools.json` `v2From` (checked by worker tests). */
+export const POOL_V2_FROM = "2027-01";
+
+/** Whether `month`'s pool pays the top 3 + treasury on chain (v2) instead of one address split by hand (v1). */
+export const paysOnChain = (month: string) => month >= POOL_V2_FROM;
+
+/**
+ * Percent of a v2 payout to 1st, 2nd and 3rd (50/30/20 of the 90 % left after the treasury).
+ * Same constants as `KasmanPool.sil` (`total * 45 / 100` ...) and `contracts/tool/src/pool.rs` `SHARES`.
+ */
+export const PAYOUT_PERCENT = [45, 27, 18] as const;
+
+/** The contract's integer arithmetic, in sompi: 1st/2nd/3rd rounded down, the treasury keeps the rest (>= 10 %). */
+export function payoutSompi(total: bigint) {
+  const [first, second, third] = PAYOUT_PERCENT.map((pct) => (total * BigInt(pct)) / 100n);
+  return { first, second, third, treasury: total - first - second - third };
+}
+
+/**
+ * KAS amounts by rank (plus the treasury cut) for a given total pool balance, computed exactly
+ * as the covenant pays them (before the payout transaction's miner fee, at most a few thousandths of a KAS).
+ */
 export function prizeSplit(pool: number) {
-  const treasury = pool * PRIZE_SPLIT.treasuryShare;
-  const distributable = pool - treasury;
-  return {
-    treasury,
-    first: distributable * PRIZE_SPLIT.first,
-    second: distributable * PRIZE_SPLIT.second,
-    third: distributable * PRIZE_SPLIT.third,
-  };
+  const s = payoutSompi(BigInt(Math.round(pool * 1e8)));
+  const kas = (sompi: bigint) => Number(sompi) / 1e8;
+  return { treasury: kas(s.treasury), first: kas(s.first), second: kas(s.second), third: kas(s.third) };
 }
 
 /** 1st place's exclusive bonus prize, on top of its KAS share. */

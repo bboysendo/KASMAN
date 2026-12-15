@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { getMonthlyLeaderboard, getPoolStatus, type PlayerEntry, type PoolStatus } from "../lib/leaderboard";
 import { KAS_TICKER } from "../lib/bonusTokens";
-import { previousMonth, prizeSplit } from "../lib/prices";
+import { paysOnChain, previousMonth, prizeSplit } from "../lib/prices";
 
 const MEDALS = ["\u{1F947}", "\u{1F948}", "\u{1F949}"];
 
@@ -29,12 +29,12 @@ function CopyAddress({ address }: { address: string }) {
 }
 
 /**
- * Previous month's Top 3, so the owner can pay them by hand (see `DESPLIEGUE.md` section 7). The
- * KAS amount is an estimate: `KasmanPool.sil` pays the whole pool to a single address the owner
- * chooses at payout time, so the 50/30/20 split per winner (`prizeSplit`, `PrizeDistribution`)
- * isn't on chain — this reads last month's pool balance, which goes to 0 once it's actually been
- * withdrawn for payout. Mirrors `/api/month/:m/settlement`'s `rollover` rule (worker/index.ts):
- * below the games goal, nothing was meant to be paid out, so no KAS estimate is shown either.
+ * Previous month's Top 3 (see `DESPLIEGUE.md` section 7). From `POOL_V2_FROM` the pool contract
+ * (KasmanPool v2) pays them on chain with exactly `prizeSplit`'s amounts, and a podium place nobody
+ * took rolls into the next month's pool; older months (v1) went to one address and were split by
+ * hand. Amounts read last month's pool balance, which goes to 0 once it has been paid out.
+ * Mirrors `/api/month/:m/settlement`'s `rollover` rule (worker/index.ts): below the games goal,
+ * nothing was meant to be paid out, so no KAS amount is shown either.
  */
 export default function PreviousMonthWinners({ className = "", embedded = false }: { className?: string; embedded?: boolean }) {
   const month = previousMonth();
@@ -54,7 +54,8 @@ export default function PreviousMonthWinners({ className = "", embedded = false 
     <div className={`${embedded ? "" : "rounded-xl border border-white/10 bg-white/[0.03] p-4"} ${className}`}>
       <p className="text-xs uppercase tracking-widest text-white/50">Last Month&apos;s Winners</p>
       <p className="mt-1 text-[11px] text-white/40">
-        {month} &middot; {status && !goalReached ? "games goal not met" : "estimated 50/30/20 split, paid out by hand"}
+        {month} &middot;{" "}
+        {status && !goalReached ? "games goal not met" : paysOnChain(month) ? "50/30/20 split, paid on chain by the pool contract" : "estimated 50/30/20 split, paid out by hand"}
       </p>
 
       {rows === null || !status ? (
@@ -85,6 +86,9 @@ export default function PreviousMonthWinners({ className = "", embedded = false 
               </li>
             ))}
           </ul>
+          {goalReached && paysOnChain(month) && rows.length < 3 && (
+            <p className="mt-3 text-[11px] text-white/40">Unclaimed podium places rolled over to this month&apos;s pool.</p>
+          )}
         </>
       )}
     </div>

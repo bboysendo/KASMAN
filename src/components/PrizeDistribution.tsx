@@ -4,9 +4,9 @@ import { FIRST_PLACE_NFT, PRIZE_SPLIT } from "../lib/prices";
 
 /**
  * Monthly reward breakdown, computed live from the pool's current KAS balance plus the month's bonus
- * tokens. Every token gets the same top-3 shares (`PRIZE_SPLIT`). Display only: the covenant still
- * pays a single address per month (see `contracts/KasmanPool.sil`); the owner splits 2nd/3rd manually
- * after withdrawing (`rankAmounts` in `src/lib/bonusTokens.ts`).
+ * tokens. Every token gets the same top-3 shares (`PRIZE_SPLIT`). KAS amounts use the pool
+ * contract's own arithmetic (`prizeSplit`): from `POOL_V2_FROM` KasmanPool v2 pays them on chain;
+ * earlier months and bonus tokens are paid by hand (`rankAmounts` in `src/lib/bonusTokens.ts`).
  */
 /** `compact` shrinks it for tight spots (the Play game view's sidebar). */
 export default function PrizeDistribution({ pool, className = "", compact = false }: { pool: number; className?: string; compact?: boolean }) {

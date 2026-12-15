@@ -3,8 +3,9 @@ import { currentMonth, PRIZE_SPLIT, prizeSplit } from "./prices";
 
 /**
  * Bonus tokens added to a month's prize pool on top of the KAS pool (e.g. KASPI, a meme coin).
- * Owner's config: edit `BONUS_TOKENS` below, rebuild and deploy. Display only, like `PRIZE_SPLIT`:
- * nothing on chain or in the Worker holds these amounts, so the owner funds and pays them out by hand.
+ * Owner's config: edit `BONUS_TOKENS` below, rebuild and deploy. Display only (unlike KAS, which
+ * KasmanPool v2 splits on chain): nothing on chain or in the Worker holds these amounts, so the owner
+ * funds and pays them out by hand.
  */
 export interface BonusToken {
   /** Ticker shown next to the amount, e.g. "KASPI". */

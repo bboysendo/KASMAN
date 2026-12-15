@@ -4,6 +4,7 @@ Guía completa para poner en marcha Kasman: contratos de Kaspa, Worker de Cloudf
 
 > Estado a septiembre de 2026:
 > - **Juego + bote mensual (KasmanPool)**: listo para desplegar en testnet. No se ha hecho todavía ningún pago ni payout real contra un nodo.
+> - **KasmanPool v2** (diciembre de 2026, local, sin desplegar): desde `2027-01` el contrato reparte el bote en cadena (45/27/18 % al top 3 y el resto, ≥10 %, a la tesorería) o lo pasa entero al mes siguiente. Los meses anteriores siguen en v1 (`KasmanPool_v1.sil`). Ver secciones 4 y 7.
 > - **Colección NFT (50 KAS) + recompensas KASMAN on-chain**: contratos, comando de despliegue, web (pago con ficha, check-in, claim, mint, stake) y Worker (partidas gratis) terminados y probados en local. **Aún no desplegados en testnet**: el `src/lib/onchain.json` del repositorio es un ensayo (`deployed: false`) y la web muestra el NFT y las recompensas como "not live". Ver la sección 8.
 
 ---
@@ -16,8 +17,8 @@ Guía completa para poner en marcha Kasman: contratos de Kaspa, Worker de Cloudf
 | API (`worker/index.ts`) | Cloudflare Worker, plan **gratuito** | Login con wallet, pagos, partidas, ranking |
 | Verificador (`worker/verifier.ts`) | Durable Object (SQLite) | Re-simula cada partida para evitar trampas |
 | Base de datos (`worker/schema.sql`) | Cloudflare D1 | Jugadores, sesiones, pedidos, inventario, resultados |
-| `KasmanPool.sil` | Kaspa L1 (una dirección por mes) | Guarda el KAS del bote mensual |
-| `kasman-pool` (`contracts/tool`) | Tu ordenador | Genera direcciones del bote, paga al ganador y despliega (una vez) NFT + recompensas + token |
+| `KasmanPool.sil` (v2, desde `v2From`) y `KasmanPool_v1.sil` (meses anteriores) | Kaspa L1 (una dirección por mes) | Guarda el KAS del bote mensual; v2 lo reparte al top 3 + tesorería en cadena |
+| `kasman-pool` (`contracts/tool`) | Tu ordenador | Genera direcciones del bote, paga el bote (o lo pasa al mes siguiente) y despliega (una vez) NFT + recompensas + token |
 | `KCC20.sil`, `KasmanNFT.sil`, `KasmanRewards.sil`, `DailyMinter.sil`, `Treasury.sil` | Kaspa L1 | NFT (mint 50 KAS, stake), registro de días y recompensas, token KASMAN |
 | SDK de Kaspa (`vendor/kaspa`, `kaspa-wasm` 2.0.1) | Navegador del jugador (y `scripts/broadcast.mjs`) | Construye, valora y envía las transacciones con contratos (≈11,5 MB, se descarga la primera vez que se usa) |
 
@@ -83,18 +84,49 @@ El mismo comando sirve para las tres claves: la privada se usa como `ORACLE_KEY`
 
 ## 4. Contrato del bote (KasmanPool)
 
-Cada mes tiene su propia dirección, derivada de la clave pública del oráculo y del mes. Hay que generar la lista y publicarla con el Worker:
+Cada mes tiene su propia dirección, derivada de la clave pública del oráculo, del mes y (desde v2) de la **dirección de la tesorería**. Hay que generar la lista y publicarla con el Worker:
 
 ```bash
-# testnet
-kasman-pool pools <oracle-pubkey> testnet 2026-10 24 > worker/pools.json
-# mainnet
-kasman-pool pools <oracle-pubkey> mainnet 2026-10 24 > worker/pools.json
+# testnet (lo que hay ahora: 2026-09..2026-12 en v1, 2027-01 en adelante en v2)
+kasman-pool pools <oracle-pubkey> testnet <tesorería> 2026-09 24 --v2-from 2027-01 > worker/pools.json
+# mainnet (todo en v2: sin --v2-from, empieza en el primer mes)
+kasman-pool pools <oracle-pubkey> mainnet <tesorería> 2027-01 24 > worker/pools.json
 ```
 
-- `24` = número de meses. Cuando se acerque el último mes de la lista, vuelve a generarla y redespliega. Si falta el mes actual, la API responde `503 No pool address for <mes>`.
+- `<tesorería>` = adónde va el 10 % de cada reparto. Puede ser la **dirección** del contrato `Treasury.sil` (`kaspatest:p…` / `kaspa:p…`), la **clave pública de su propietario** (64 hex: la herramienta calcula la dirección de ese `Treasury.sil`) o cualquier otra dirección. Queda escrita en `pools.json` (`treasury`).
+- `24` = número de meses. Cuando se acerque el último mes de la lista, vuelve a generarla (con la **misma** tesorería y el **mismo** `--v2-from`) y redespliega. Si falta el mes actual, la API responde `503 No pool address for <mes>`.
+- `--v2-from` (`v2From` en `pools.json`) = primer mes con el contrato v2. Los meses anteriores conservan su dirección v1. La web tiene una copia en `src/lib/prices.ts` (`POOL_V2_FROM`); los tests fallan si no coinciden.
 - La red del archivo (`testnet` o `mainnet`) decide también qué red exige la web a KasWare.
-- **Si cambias la clave del oráculo, cambian todas las direcciones.** No lo hagas a mitad de mes con dinero en el bote.
+- **Si cambias la clave del oráculo o la tesorería, cambian todas las direcciones v2.** No lo hagas a mitad de mes con dinero en el bote.
+
+**Tesorería actual de los botes en testnet:** `kaspatest:qrtfmlgmpa4k7el9xmuu9m477h24y24gpwxfhpg40rdxpmeuqy6ecg5q4nn33`, una wallet KasWare (P2PK) del propietario: el 10 % de cada reparto v2 llega ahí directamente y se gasta con la clave de esa wallet. Generado con:
+
+```bash
+kasman-pool pools 591ececf144fce8c9def60def641db81870270243ef253cf46481d2cc655baa2 testnet kaspatest:qrtfmlgmpa4k7el9xmuu9m477h24y24gpwxfhpg40rdxpmeuqy6ecg5q4nn33 2026-09 24 --v2-from 2027-01 > worker/pools.json
+kasman-pool deploy testnet https://api-tn10.kaspa.org 591ececf144fce8c9def60def641db81870270243ef253cf46481d2cc655baa2 kaspatest:pqezpwfmyyasc9clp235syk4use8y2af5xefh4utqc98dechk9lmutkzaqmm2 --pool-treasury kaspatest:qrtfmlgmpa4k7el9xmuu9m477h24y24gpwxfhpg40rdxpmeuqy6ecg5q4nn33 --dry-run > src/lib/onchain.json
+```
+
+El **Treasury de la colección NFT** (mints y royalties) del `onchain.json` de ensayo sigue siendo el `Treasury.sil` antiguo (`kaspatest:pqezpw…`), cuya clave no está confirmada. No es un problema mientras sea un ensayo (`deployed: false`), pero **antes del despliegue real** pasa a `deploy` como `<treasury>` la clave pública de una clave que controles (el NFT necesita un `Treasury.sil`, no una wallet).
+
+### 4.1. Cambiar la tesorería
+
+La tesorería está en dos sitios que deben coincidir: `worker/pools.json` (`treasury`, adónde pagan los botes v2) y `src/lib/onchain.json` (`poolTreasurySpk` y `poolTemplate`: qué botes reconoce `KasmanRewards` como entrada pagada). Para cambiarla, antes de que el primer mes v2 reciba dinero:
+
+```bash
+cd contracts/tool
+cargo run --release -- pools <oracle-pubkey> testnet <tesorería nueva> 2026-09 24 --v2-from 2027-01 > ../../worker/pools.json
+cargo run --release -- deploy testnet https://api-tn10.kaspa.org <oracle-pubkey> <treasury NFT> --pool-treasury <tesorería nueva> --dry-run > ../../src/lib/onchain.json
+cd ../.. && pnpm test
+```
+
+`<treasury NFT>` es el `Treasury.sil` que cobra mints y royalties (clave pública del propietario o su dirección `p…`); si es la misma que la del bote, sobra `--pool-treasury`. `worker/covenant.test.ts` comprueba que cada dirección v2 de `pools.json` sale de la plantilla y la tesorería de `onchain.json`. Con los contratos NFT/recompensas ya desplegados, cambiar la tesorería obliga a desplegarlos de nuevo.
+
+### 4.2. Paso de v1 a v2 (testnet)
+
+- Diciembre de 2026 se cierra y se paga con v1 (`KasmanPool_v1.sil`, un solo destino). Su rollover va a la dirección **v2** de enero.
+- Los pedidos de enero solo irán a v2 si el Worker con el `pools.json` nuevo está desplegado **antes del 1 de enero (UTC)**.
+- El KAS que esté en una dirección v1 solo lo mueve el contrato v1: no borres `KasmanPool_v1.sil` ni cambies `--v2-from` mientras quede saldo en alguna (2026-09…2026-12). Comprueba los saldos con `/api/pool?month=2026-09`, etc.
+- El `pools.json` antiguo tenía direcciones v1 también para 2027-01…2028-08. Nadie debería haber pagado a ellas (enero no ha empezado), pero compruébalo antes de desplegar: `curl https://api-tn10.kaspa.org/addresses/<dirección antigua>/balance`.
 
 No hace falta "desplegar" el contrato: una dirección P2SH existe en cuanto alguien le envía KAS.
 
@@ -209,17 +241,22 @@ cd contracts/tool && cargo test
 
 ---
 
-## 7. Operación: pagar el bote al ganador
+## 7. Operación: pagar el bote
 
 El pago es **manual**: tú decides cuándo. El contrato no bloquea el dinero hasta fin de mes.
 
 1. Descarga el resultado del mes:
 
    ```bash
-   curl https://<tu-dominio>/api/month/2026-10/settlement > settlement.json
+   curl https://<tu-dominio>/api/month/2027-01/settlement > settlement.json
    ```
 
-   Contiene `winner` (dirección del nº 1), `root` (huella SHA-256 del ranking), `paidGames`/`gamesGoal` (entradas de 1 KAS pagadas este mes frente al objetivo de `GAMES_GOAL`, `src/lib/prices.ts`, hoy 300) y `rollover` (`true` si nadie jugó **o** si el mes no llegó a `gamesGoal`: el ganador es entonces la dirección del bote del mes siguiente). El objetivo de partidas es solo informativo — no bloquea nada en el contrato — pero el Leaderboard lo muestra como "LOCKED/UNLOCKED" para orientar la decisión.
+   Siempre contiene `version` (1 o 2), `pool` (dirección del bote de ese mes), `root` (huella SHA-256 del ranking), `paidGames`/`gamesGoal` (entradas de 1 KAS pagadas este mes frente a `GAMES_GOAL`, `src/lib/prices.ts`, hoy 300), `rollover` (`true` si nadie jugó **o** si el mes no llegó a `gamesGoal`) y `rolloverTo` (bote del mes siguiente).
+
+   - **v1** (meses anteriores a `v2From`): `winner` = el nº 1, o `rolloverTo` si hay rollover. Todo va a esa dirección.
+   - **v2**: `action` = `"payout"` o `"rollover"`, `treasury` y `recipients` (puestos 1 a 3 con `address` y `bps` 4500/2700/1800). Un puesto sin jugador lleva `address: null`: su parte va al bote del mes siguiente. Con `rollover` el bote entero (menos la comisión) pasa al mes siguiente **sin** el 10 % de tesorería.
+
+   El objetivo de partidas no lo comprueba el contrato: lo decide el Worker al elegir `action`. El Leaderboard lo muestra como "LOCKED/UNLOCKED".
 
 2. Revisa el ranking (`/api/month/2026-10/export`) antes de pagar. Es la única oportunidad de detectar algo raro.
 
@@ -231,7 +268,11 @@ El pago es **manual**: tú decides cuándo. El contrato no bloquea el dinero has
 
    En PowerShell: `$env:ORACLE_KEY="<clave>"; kasman-pool payout ...`. Cierra la terminal al terminar para no dejar la clave en el entorno.
 
-   La herramienta firma con la clave del oráculo, gasta todas las salidas del bote de ese mes hacia el ganador, **verifica cada entrada con el motor de scripts oficial** y solo entonces envía la transacción. Lo que entre después en el mismo mes se puede pagar con otra ejecución.
+   La herramienta recalcula con tu `ORACLE_KEY` la dirección del bote (y en v2 la del mes siguiente, con la `treasury` del settlement) y **se niega a firmar** si no coinciden con `pool`/`rolloverTo`. Después muestra el reparto, firma, gasta todas las salidas del bote de ese mes, **verifica cada entrada con el motor de scripts oficial** (incluido el `computeBudget` de cada entrada) y solo entonces envía.
+
+   - v2 agrupa hasta 16 entradas por transacción (repartiendo el valor entre grupos). Cada transacción paga 45/27/18 % del importe menos comisión y el resto a la tesorería; la comisión normal es ~0,0001–0,0012 KAS y el contrato no acepta más de 0,005 KAS + 0,001 KAS por entrada.
+   - Un reparto necesita al menos ~2,05 KAS por transacción (con menos, las 4 salidas superan la masa estándar). Con el objetivo de 300 partidas no ocurre; un resto pequeño que llegue tarde se pasa al mes siguiente con un rollover.
+   - La firma queda pública tras el primer envío: cualquiera puede reutilizarla con pagos que lleguen tarde a ese mes, pero solo hacia las mismas direcciones, en las mismas proporciones y con la comisión limitada. Lo que entre después lo puedes repartir con otra ejecución.
 
    Si la API REST rechaza la transacción (la de testnet-10 no admite los campos de las transacciones versión 1), la herramienta la guarda en `payout-txs.json`. Envíala por un nodo con `node scripts/broadcast.mjs contracts/tool/payout-txs.json <testnet-10|mainnet>`.
 
@@ -283,7 +324,7 @@ Rareza por número de NFT y ventajas del NFT **stakeado** (modo LOCKED de `Kasma
 
 Kaspa no tiene almacenamiento global: los datos de un contrato viven en UTXOs. `KasmanRewards` es **un solo contrato (un covenant ID) con una "ficha" (UTXO) por jugador**. Nadie puede falsificar fichas, porque todas llevan el mismo covenant ID. Ni el Worker ni ninguna clave tuya intervienen en el registro ni en el pago.
 
-- **Pagar una entrada registra el día.** El pago de 1 KAS a un `KasmanPool` va en la misma transacción que la ficha. El contrato reconstruye la dirección del bote a partir del mes, así que no se puede pagar a otro sitio.
+- **Pagar una entrada registra el día.** El pago de 1 KAS a un `KasmanPool` va en la misma transacción que la ficha. El contrato reconstruye la dirección del bote a partir del mes, así que no se puede pagar a otro sitio. Solo reconoce botes **v2** (`poolTemplate` de `onchain.json`): una entrada pagada a un mes v1 no cuenta como día.
   - El primer pago crea la ficha (`open`, desde la raíz): día 1 a 1.0x.
   - Después, `play` suma el día (10 puntos) si la ficha lleva al menos 24 h sin cambiar.
   - Un segundo pago dentro de las 24 h se hace sin la ficha: vale como entrada, pero no suma día.
@@ -327,11 +368,13 @@ Se hace una sola vez. Después los contratos funcionan solos: la web construye l
 
    ```bash
    cd contracts/tool
-   DEPLOY_KEY=<clave de despliegue> cargo run --release -- deploy testnet https://api-tn10.kaspa.org <oracle-pubkey> <treasury-pubkey> > ../../src/lib/onchain.json
+   DEPLOY_KEY=<clave de despliegue> cargo run --release -- deploy testnet https://api-tn10.kaspa.org <oracle-pubkey> <treasury> > ../../src/lib/onchain.json
    cd ../..
    ```
 
-   En PowerShell: `$env:DEPLOY_KEY="<clave>"; cargo run --release -- deploy testnet https://api-tn10.kaspa.org <oracle-pubkey> <treasury-pubkey> | Out-File -Encoding utf8 ../../src/lib/onchain.json`. Cierra la terminal al terminar.
+   En PowerShell: `$env:DEPLOY_KEY="<clave>"; cargo run --release -- deploy testnet https://api-tn10.kaspa.org <oracle-pubkey> <treasury> | Out-File -Encoding utf8 ../../src/lib/onchain.json`. Cierra la terminal al terminar.
+
+   `<treasury>` = clave pública del propietario del `Treasury.sil` o su dirección `p…`. Por defecto es también la tesorería de los botes v2; si `pools.json` usa otra, añade `--pool-treasury <la de pools.json>` (sección 4.1). Después pasa `pnpm test`: `worker/covenant.test.ts` falla si `onchain.json` y `pools.json` no casan.
 
    Resultado: `src/lib/onchain.json` (IDs de los contratos, plantillas, `"deployed": true`) y `contracts/tool/deploy-txs.json` (4 transacciones firmadas; está en `.gitignore`).
 
@@ -504,7 +547,11 @@ Es la prueba más importante: **todavía no se ha hecho nunca contra un nodo rea
    curl http://localhost:5173/api/month/2026-09/settlement > settlement.json
    ```
 
-   Cambia `2026-09` por el mes actual. `winner` debe ser tu dirección `kaspatest:`.
+   Cambia `2026-09` por el mes actual. En un mes v1 `winner` debe ser tu dirección `kaspatest:`.
+
+   **Mes v2 (desde 2027-01):** sin llegar a 300 partidas el settlement dice `"action": "rollover"`. Prueba las dos cosas, con importes pequeños:
+   - **Rollover:** paga tal cual. Todo el bote (menos la comisión) debe aparecer en la dirección del mes siguiente (`rolloverTo`).
+   - **Reparto:** para probarlo sin 300 partidas, edita `settlement.json` a mano: `"action": "payout"` y `"recipients": [{"rank": 1, "address": "<tu kaspatest:q…>"}, {"rank": 2, "address": null}, {"rank": 3, "address": null}]`. El contrato no mira el objetivo de partidas. Deben salir 4 salidas: 45 % a tu wallet, 27 % + 18 % al bote del mes siguiente y ~10 % a la tesorería. El bote necesita ≥ ~2,05 KAS.
 
 3. Carga la clave de prueba del oráculo y paga:
 
@@ -557,7 +604,9 @@ Para pasar después a mainnet, usa una **base de datos D1 nueva** (no mezcles ju
 ## 10. Paso a mainnet (lista de comprobación)
 
 - [ ] Clave del oráculo **nueva**, generada y guardada fuera del repositorio, con copia de seguridad.
-- [ ] `worker/pools.json` regenerado con `mainnet` y la clave pública nueva.
+- [ ] `worker/pools.json` regenerado con `mainnet`, la clave pública nueva y la **tesorería de mainnet** (sin `--v2-from`: todo v2). Revisa `treasury` en el archivo.
+- [ ] `src/lib/onchain.json` de mainnet con la misma tesorería de botes (`poolTreasurySpk`) y `pnpm test` en verde (`worker/covenant.test.ts`).
+- [ ] `POOL_V2_FROM` (`src/lib/prices.ts`) igual al `v2From` de `pools.json`.
 - [ ] `KASPA_API` = `https://api.kaspa.org` en `wrangler.jsonc`.
 - [ ] `DEV_SKIP_TX_VERIFICATION` no existe en `wrangler.jsonc` ni en los secrets del Worker desplegado (solo debe vivir en tu `.dev.vars` local; ver sección 9). Compruébalo con `pnpm exec wrangler secret list` y en el panel: Workers & Pages → kasman → Settings → Variables and Secrets.
 - [ ] Migración `worker/migrations/0002_hardening.sql` aplicada (columna `games.attempts` e índices de limpieza).
@@ -586,7 +635,10 @@ Para pasar después a mainnet, usa una **base de datos D1 nueva** (no mezcles ju
 
 - **Silverscript es experimental** y puede cambiar sin avisar. Las versiones están fijadas (Silverscript `3ed9733`, rusty-kaspa `a41a333`); no las actualices sin volver a pasar todas las pruebas.
 - **KCC20 no es un estándar auditado**: su propia documentación dice que es un ejemplo. `KasmanNFT`, `KasmanRewards`, `DailyMinter` y `Treasury` son código nuevo. **Auditoría obligatoria** antes de mainnet.
-- `KasmanPool` no está auditado. Empieza con importes pequeños.
+- `KasmanPool` (v1 y v2) no está auditado. Empieza con importes pequeños.
+- **Usa una clave de oráculo distinta en cada red.** El mensaje firmado no incluye la red: con la misma clave y la misma tesorería, una firma de testnet valdría en mainnet.
+- No borres `contracts/KasmanPool_v1.sil` ni cambies `v2From` mientras quede KAS en alguna dirección v1: solo ese código puede moverlo.
+- En v2 la dirección de tesorería forma parte de cada dirección del bote. Cambiarla deja los botes ya generados con la tesorería anterior (el KAS que tengan se paga con su `pools.json` de entonces).
 - Ninguna transacción de estos contratos se ha enviado todavía a un nodo real. El formato v1 (`computeBudget`) solo se ha probado en local y con el SDK.
 - El SDK de Kaspa va copiado en `vendor/kaspa` (v2.0.1). Si lo actualizas, vuelve a pasar `pnpm test` (sobre todo `worker/chain.test.ts`).
 - Las salidas de contrato pesan 4 unidades de masa de almacenamiento. Por eso las fichas, NFT y salidas de KASMAN llevan 2 KAS, y las piezas globales 5 KAS. Con valores menores el claim supera el límite de masa y la red lo rechaza.
